@@ -83,7 +83,7 @@ const MONTHS = ["января", "февраля", "марта", "апреля", 
 let state = structuredClone(SEED);
 let draft = null;
 let dirty = false;
-const ui = { status: "" };
+const ui = { status: "", remote: false, dataDir: "" };
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -150,6 +150,9 @@ function previousValue(date, id, skipDate) {
   const last = list[list.length - 1];
   return { date: last.date, value: last.values[id] };
 }
+function photoSrc(photo) {
+  return photo.url || photo.dataUrl || "";
+}
 function nextPose(photos) {
   const used = new Set(photos.map((p) => p.pose));
   const free = POSES.find((p) => !used.has(p.id));
@@ -181,14 +184,33 @@ function idbSet(key, value) {
     tx.onerror = () => reject(tx.error);
   }));
 }
-async function loadState() {
+async function loadRemote() {
   try {
-    const saved = await idbGet("state");
-    if (saved && Array.isArray(saved.entries)) state = saved;
-    else state = structuredClone(SEED);
+    const res = await fetch("/api/journal", { headers: { Accept: "application/json" } });
+    const type = res.headers.get("content-type") || "";
+    if (!res.ok || !type.includes("application/json")) return null;
+    const data = await res.json();
+    if (!data || !Array.isArray(data.entries)) return null;
+    return data;
   } catch (err) {
-    state = structuredClone(SEED);
-    ui.status = "Браузер не открыл хранилище. Запись пропадёт, когда закроете вкладку.";
+    return null;
+  }
+}
+async function loadState() {
+  const remote = await loadRemote();
+  if (remote) {
+    state = remote;
+    ui.remote = true;
+    ui.dataDir = remote.dataDir || "";
+  } else {
+    try {
+      const saved = await idbGet("state");
+      if (saved && Array.isArray(saved.entries)) state = saved;
+      else state = structuredClone(SEED);
+    } catch (err) {
+      state = structuredClone(SEED);
+      ui.status = "Браузер не открыл хранилище. Запись пропадёт, когда закроете вкладку.";
+    }
   }
   delete state.commentary;
   state.entries.forEach(ensure);
@@ -196,11 +218,33 @@ async function loadState() {
 async function persist() {
   state.savedAt = new Date().toISOString();
   delete state.commentary;
+  if (ui.remote) {
+    try {
+      const res = await fetch("/api/journal", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(state)
+      });
+      const type = res.headers.get("content-type") || "";
+      const data = type.includes("application/json") ? await res.json() : null;
+      if (!res.ok || !data || !Array.isArray(data.entries)) throw new Error("save");
+      state = data;
+      ui.dataDir = data.dataDir || ui.dataDir;
+      state.entries.forEach(ensure);
+      setStatus("Записано в базу на этом компьютере");
+      return true;
+    } catch (err) {
+      setStatus("База не записала изменения");
+      return false;
+    }
+  }
   try {
     await idbSet("state", state);
-    setStatus("Записано в этот браузер");
+    setStatus("Записано в этот браузер. База на компьютере сейчас не открыта.");
+    return true;
   } catch (err) {
     setStatus("Не удалось записать в этот браузер");
+    return false;
   }
 }
 function setStatus(text) {
@@ -210,9 +254,15 @@ function setStatus(text) {
 }
 
 function storageHTML() {
+  if (ui.remote) {
+    const where = ui.dataDir ? " Папка базы: " + ui.dataDir + "." : "";
+    return '<section class="store"><h2>Где хранятся замеры и фото</h2>' +
+      "<p>Цифры лежат в базе SQLite на этом компьютере, фото — отдельными файлами рядом с ней." + esc(where) + " На сайт они не отправляются. Любой браузер на этом компьютере открывает одну и ту же базу. Телефон её не видит.</p>" +
+      "<p>Готовых фотографий в журнале нет: снимки с диска нужно добавить к дате. После «Сохранить» они запишутся в базу.</p></section>";
+  }
   return '<section class="store"><h2>Где хранятся замеры и фото</h2>' +
-    "<p>После «Сохранить» цифры и снимки записываются в этот браузер на этом компьютере. На сайт они не отправляются. Другой браузер и телефон их не увидят: нажмите «Скачать копию», перенесите файл и откройте его кнопкой «Загрузить копию».</p>" +
-    "<p>Готовых фотографий в журнале нет. Снимки лежат у вас на диске и на публичный сайт не выкладывались. Добавьте их к нужной дате кнопкой «Добавить».</p></section>";
+    "<p>Сейчас открыта страница без базы, поэтому запись остаётся в этом браузере. База SQLite и папка фото запускаются на вашем компьютере: файл start.bat, затем адрес 127.0.0.1:8787.</p>" +
+    "<p>Готовых фотографий здесь нет. На публичный сайт они не выкладывались.</p></section>";
 }
 function measuresHTML(entry) {
   const filled = METRICS.filter((m) => entry.values && entry.values[m.id] != null);
@@ -224,7 +274,7 @@ function measuresHTML(entry) {
 function shotsHTML(entry) {
   if (entry.photos && entry.photos.length) {
     return '<div class="shots">' + entry.photos.map((p) => {
-      return '<figure class="shot"><a href="' + esc(p.dataUrl) + '" target="_blank" rel="noopener"><img src="' + esc(p.dataUrl) + '" alt="' + esc(poseLabel(p.pose)) + '"></a><figcaption>' + esc(poseLabel(p.pose)) + "</figcaption></figure>";
+      return '<figure class="shot"><a href="' + esc(photoSrc(p)) + '" target="_blank" rel="noopener"><img src="' + esc(photoSrc(p)) + '" alt="' + esc(poseLabel(p.pose)) + '"></a><figcaption>' + esc(poseLabel(p.pose)) + "</figcaption></figure>";
     }).join("") + "</div>";
   }
   return '<div class="no-photo"><span>Фото не добавлены</span><button type="button" class="btn small" data-action="go" data-hash="#/edit/' + esc(entry.date) + '">Добавить</button></div>';
@@ -256,19 +306,21 @@ function photoTiles() {
   if (!draft.photos.length) return "";
   return '<div class="photo-grid">' + draft.photos.map((p) => {
     const options = POSES.map((pose) => '<option value="' + pose.id + '"' + (p.pose === pose.id ? " selected" : "") + ">" + esc(pose.label) + "</option>").join("");
-    return '<figure class="tile"><img src="' + esc(p.dataUrl) + '" alt=""><div class="row"><label class="pose-label">Стойка<select class="pose-select" data-photo="' + esc(p.id) + '">' + options + '</select></label><button type="button" class="btn small danger" data-action="remove-photo" data-photo="' + esc(p.id) + '">Убрать</button></div></figure>';
+    return '<figure class="tile"><img src="' + esc(photoSrc(p)) + '" alt=""><div class="row"><label class="pose-label">Стойка<select class="pose-select" data-photo="' + esc(p.id) + '">' + options + '</select></label><button type="button" class="btn small danger" data-action="remove-photo" data-photo="' + esc(p.id) + '">Убрать</button></div></figure>';
   }).join("") + "</div>";
 }
 function editorHTML() {
   const del = draft.isNew ? "" : '<button type="button" class="btn danger" data-action="delete">Удалить дату</button>';
   return "<h1>" + (draft.isNew ? "Новый замер" : esc(longDate(draft.originalDate))) + "</h1>" +
-    '<p class="lede">Пустое поле значит, что это место сегодня не мерили. Цифры и фото запишутся в этот браузер только после «Сохранить».</p>' +
+    '<p class="lede">' + (ui.remote
+      ? "Пустое поле значит, что это место сегодня не мерили. После «Сохранить» цифры попадут в базу, фото — в папку рядом с ней."
+      : "Пустое поле значит, что это место сегодня не мерили. База на компьютере сейчас не открыта, поэтому запись останется в этом браузере.") + "</p>" +
     '<form class="editor" id="editor-form"><div class="stack">' +
     '<section class="group"><label class="field"><span class="label">Дата</span><input class="date" id="draft-date" type="date" value="' + esc(draft.date) + '" required></label></section>' +
     groupsHTML() +
     '<section class="group"><label class="field"><span class="label">Заметка</span><textarea class="text" id="draft-note">' + esc(draft.note) + "</textarea></label></section>" +
     '<div class="editor-actions"><div>' + del + '</div><div class="right"><button type="button" class="btn" data-action="cancel">Отмена</button><button type="submit" class="btn primary">Сохранить</button></div></div></div>' +
-    '<aside class="photo-panel"><h2>Фото</h2><p class="help">Анфас, профиль и спина. Снимок сжимается и остаётся в этом браузере.</p>' +
+    '<aside class="photo-panel"><h2>Фото</h2><p class="help">Анфас, профиль и спина. Снимок сжимается и записывается вместе с замером.</p>' +
     '<div class="drop" id="drop"><strong>Добавить снимки</strong><span class="hint">Перетащите файлы сюда или выберите их на диске</span><button type="button" class="btn" data-action="pick-photos">Выбрать снимки</button><input id="photo-input" type="file" accept="image/*" multiple hidden></div>' +
     '<div id="photo-mount">' + photoTiles() + "</div></aside></form>";
 }
@@ -363,7 +415,7 @@ function readDraftFromForm() {
   draft.date = document.getElementById("draft-date").value;
   draft.note = document.getElementById("draft-note").value;
 }
-function saveDraft(event) {
+async function saveDraft(event) {
   event.preventDefault();
   readDraftFromForm();
   if (!draft.date) {
@@ -394,11 +446,34 @@ function saveDraft(event) {
   if (index >= 0) state.entries[index] = entry;
   else state.entries.push(entry);
   dirty = false;
-  persist();
+  const ok = await persist();
+  if (!ok) {
+    dirty = true;
+    return;
+  }
   location.hash = "#/";
 }
-function exportState() {
-  const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+async function exportState() {
+  const copy = structuredClone(state);
+  if (ui.remote) {
+    for (const entry of copy.entries) {
+      for (const photo of entry.photos || []) {
+        if (!photo.url || photo.dataUrl) continue;
+        const res = await fetch(photo.url);
+        photo.dataUrl = await blobToDataUrl(await res.blob());
+        delete photo.url;
+      }
+    }
+  }
+  const blob = new Blob([JSON.stringify(copy, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "zamery-backup.json";
@@ -416,8 +491,8 @@ async function importState(file) {
     data.entries.forEach(ensure);
     state = data;
     dirty = false;
-    await persist();
-    setStatus("Копия загружена в этот браузер");
+    const ok = await persist();
+    setStatus(ok ? (ui.remote ? "Копия записана в базу" : "Копия загружена в этот браузер") : "Копия не записалась");
     location.hash = "#/";
     route();
   } catch (err) {
@@ -425,7 +500,7 @@ async function importState(file) {
   }
 }
 
-function onClick(event) {
+async function onClick(event) {
   const btn = event.target.closest("[data-action]");
   if (btn) {
     const action = btn.getAttribute("data-action");
@@ -442,7 +517,11 @@ function onClick(event) {
       if (!confirm("Удалить " + longDate(draft.originalDate) + "?")) return;
       state.entries = state.entries.filter((e) => e.date !== draft.originalDate);
       dirty = false;
-      persist();
+      const ok = await persist();
+      if (!ok) {
+        dirty = true;
+        return;
+      }
       location.hash = "#/";
     }
     return;
