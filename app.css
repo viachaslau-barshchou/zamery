@@ -279,10 +279,26 @@ select.pose-select { min-height: 40px; padding: 6px 10px; }
   margin-top: 4px;
 }
 .editor-actions .right { display: flex; gap: 8px; }
+.auth-sheet { max-width: 520px; }
+.auth { display: flex; flex-direction: column; gap: 14px; max-width: 420px; }
+.auth input {
+  background: #fff;
+  border: 1px solid var(--field);
+  border-radius: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+}
+.auth input:focus {
+  outline: none;
+  border-color: var(--ink);
+  box-shadow: 0 0 0 3px var(--focus);
+}
+.auth-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.auth-status { margin: 0; color: var(--muted); min-height: 1.4em; }
 @media (max-width: 800px) {
   .sheet { margin: 0; border: none; border-radius: 0; padding: 16px 14px 40px; }
   .topbar, .entry-head, .no-photo, .editor-actions { flex-direction: column; align-items: stretch; }
   .editor, .fields, .photo-grid { grid-template-columns: 1fr; }
   #status { text-align: left; max-width: none; }
-  .actions .btn { width: 100%; }
+  .actions .btn, .auth-actions .btn { width: 100%; }
 }

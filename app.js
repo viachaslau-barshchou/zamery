@@ -80,10 +80,15 @@ const POSES = [
 const KIND_LABEL = { measure: "Обмер", photo: "Фото", both: "Обмер и фото" };
 const MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
 
-let state = structuredClone(SEED);
+let state = { entries: [] };
 let draft = null;
 let dirty = false;
-const ui = { status: "", remote: false, dataDir: "" };
+let session = null;
+let authMode = "login";
+let knownPaths = new Set();
+let opening = null;
+const ui = { status: "" };
+const sb = window.supabase.createClient(window.ZAMERY_CONFIG.url, window.ZAMERY_CONFIG.key);
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -159,91 +164,132 @@ function nextPose(photos) {
   return free ? free.id : "other";
 }
 
-function idb() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open("zamery", 1);
-    req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains("kv")) req.result.createObjectStore("kv");
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+function authError(error) {
+  const text = (error && error.message) || "";
+  if (/invalid login/i.test(text)) return "Неверная почта или пароль";
+  if (/already registered/i.test(text)) return "Такой аккаунт уже есть. Войдите.";
+  if (/at least 6/i.test(text)) return "Пароль должен быть не короче 6 символов";
+  if (/email/i.test(text) && /invalid/i.test(text)) return "Почта выглядит неверной";
+  return "Не получилось войти. Проверьте почту и пароль.";
+}
+function dataUrlToBlob(dataUrl) {
+  const body = String(dataUrl).split(",")[1] || "";
+  const bin = atob(body);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: "image/jpeg" });
+}
+function ownPath(photo) {
+  const prefix = session.user.id + "/";
+  if (photo.path && photo.path.startsWith(prefix) && !photo.path.slice(prefix.length).includes("/")) return photo.path;
+  return prefix + photo.id + ".jpg";
+}
+function storedPhoto(photo) {
+  return { id: photo.id, pose: photo.pose, name: photo.name || "", path: photo.path };
+}
+async function signPhotos(entries) {
+  const photos = [];
+  entries.forEach((entry) => (entry.photos || []).forEach((photo) => {
+    if (photo.path) photos.push(photo);
+  }));
+  if (!photos.length) return;
+  const { data, error } = await sb.storage.from("photos").createSignedUrls(photos.map((p) => p.path), 60 * 60 * 12);
+  if (error) throw error;
+  const byPath = {};
+  (data || []).forEach((item) => {
+    if (item && item.signedUrl) byPath[item.path] = item.signedUrl;
+  });
+  photos.forEach((photo) => {
+    if (byPath[photo.path]) photo.url = byPath[photo.path];
   });
 }
-function idbGet(key) {
-  return idb().then((db) => new Promise((resolve, reject) => {
-    const req = db.transaction("kv", "readonly").objectStore("kv").get(key);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+async function ensureSeed() {
+  const { data: account, error: accountError } = await sb.from("account").select("user_id").maybeSingle();
+  if (accountError) throw accountError;
+  if (account) return;
+  const rows = SEED.entries.map((entry) => ({
+    user_id: session.user.id,
+    date: entry.date,
+    kind: entry.kind,
+    note: entry.note,
+    values: entry.values,
+    photos: []
   }));
-}
-function idbSet(key, value) {
-  return idb().then((db) => new Promise((resolve, reject) => {
-    const tx = db.transaction("kv", "readwrite");
-    tx.objectStore("kv").put(value, key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  }));
-}
-async function loadRemote() {
-  try {
-    const res = await fetch("/api/journal", { headers: { Accept: "application/json" } });
-    const type = res.headers.get("content-type") || "";
-    if (!res.ok || !type.includes("application/json")) return null;
-    const data = await res.json();
-    if (!data || !Array.isArray(data.entries)) return null;
-    return data;
-  } catch (err) {
-    return null;
-  }
+  const { error } = await sb.from("entries").upsert(rows, { onConflict: "user_id,date" });
+  if (error) throw error;
+  const { error: readyError } = await sb.from("account").insert({ user_id: session.user.id });
+  if (readyError && readyError.code !== "23505") throw readyError;
 }
 async function loadState() {
-  const remote = await loadRemote();
-  if (remote) {
-    state = remote;
-    ui.remote = true;
-    ui.dataDir = remote.dataDir || "";
-  } else {
-    try {
-      const saved = await idbGet("state");
-      if (saved && Array.isArray(saved.entries)) state = saved;
-      else state = structuredClone(SEED);
-    } catch (err) {
-      state = structuredClone(SEED);
-      ui.status = "Браузер не открыл хранилище. Запись пропадёт, когда закроете вкладку.";
-    }
-  }
-  delete state.commentary;
+  await ensureSeed();
+  const { data, error } = await sb.from("entries").select("date,kind,note,values,photos").order("date");
+  if (error) throw error;
+  state = {
+    entries: (data || []).map((row) => ({
+      date: row.date,
+      kind: row.kind,
+      note: row.note || "",
+      values: row.values || {},
+      photos: Array.isArray(row.photos) ? row.photos : []
+    }))
+  };
   state.entries.forEach(ensure);
+  knownPaths = new Set();
+  state.entries.forEach((entry) => entry.photos.forEach((photo) => {
+    if (photo.path) knownPaths.add(photo.path);
+  }));
+  await signPhotos(state.entries);
 }
 async function persist() {
-  state.savedAt = new Date().toISOString();
-  delete state.commentary;
-  if (ui.remote) {
-    try {
-      const res = await fetch("/api/journal", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(state)
-      });
-      const type = res.headers.get("content-type") || "";
-      const data = type.includes("application/json") ? await res.json() : null;
-      if (!res.ok || !data || !Array.isArray(data.entries)) throw new Error("save");
-      state = data;
-      ui.dataDir = data.dataDir || ui.dataDir;
-      state.entries.forEach(ensure);
-      setStatus("Записано в базу на этом компьютере");
-      return true;
-    } catch (err) {
-      setStatus("База не записала изменения");
-      return false;
-    }
-  }
   try {
-    await idbSet("state", state);
-    setStatus("Записано в этот браузер. База на компьютере сейчас не открыта.");
+    for (const entry of state.entries) {
+      for (const photo of entry.photos) {
+        if (!photo.dataUrl) continue;
+        photo.path = ownPath(photo);
+        const { error } = await sb.storage.from("photos").upload(photo.path, dataUrlToBlob(photo.dataUrl), {
+          contentType: "image/jpeg",
+          upsert: true
+        });
+        if (error) throw error;
+        knownPaths.add(photo.path);
+        delete photo.dataUrl;
+      }
+    }
+    const rows = state.entries.map((entry) => ({
+      user_id: session.user.id,
+      date: entry.date,
+      kind: entry.kind,
+      note: entry.note || "",
+      values: entry.values || {},
+      photos: (entry.photos || []).filter((photo) => photo.path).map(storedPhoto)
+    }));
+    if (rows.length) {
+      const { error } = await sb.from("entries").upsert(rows, { onConflict: "user_id,date" });
+      if (error) throw error;
+    }
+    const { data: existing, error: listError } = await sb.from("entries").select("date");
+    if (listError) throw listError;
+    const keep = new Set(state.entries.map((entry) => entry.date));
+    const gone = (existing || []).map((row) => row.date).filter((date) => !keep.has(date));
+    if (gone.length) {
+      const { error } = await sb.from("entries").delete().in("date", gone);
+      if (error) throw error;
+    }
+    const nextPaths = new Set();
+    state.entries.forEach((entry) => entry.photos.forEach((photo) => {
+      if (photo.path) nextPaths.add(photo.path);
+    }));
+    const stale = [...knownPaths].filter((path) => !nextPaths.has(path));
+    if (stale.length) {
+      const { error } = await sb.storage.from("photos").remove(stale);
+      if (error) throw error;
+    }
+    knownPaths = nextPaths;
+    await signPhotos(state.entries);
+    setStatus("Записано в журнал");
     return true;
   } catch (err) {
-    setStatus("Не удалось записать в этот браузер");
+    setStatus("Журнал не записал изменения");
     return false;
   }
 }
@@ -254,15 +300,11 @@ function setStatus(text) {
 }
 
 function storageHTML() {
-  if (ui.remote) {
-    const where = ui.dataDir ? " Папка базы: " + ui.dataDir + "." : "";
-    return '<section class="store"><h2>Где хранятся замеры и фото</h2>' +
-      "<p>Цифры лежат в базе SQLite на этом компьютере, фото — отдельными файлами рядом с ней." + esc(where) + " На сайт они не отправляются. Любой браузер на этом компьютере открывает одну и ту же базу. Телефон её не видит.</p>" +
-      "<p>Готовых фотографий в журнале нет: снимки с диска нужно добавить к дате. После «Сохранить» они запишутся в базу.</p></section>";
-  }
+  const who = session && session.user && session.user.email ? " (" + session.user.email + ")" : "";
   return '<section class="store"><h2>Где хранятся замеры и фото</h2>' +
-    "<p>Сейчас открыта страница без базы, поэтому запись остаётся в этом браузере. База SQLite и папка фото запускаются на вашем компьютере: файл start.bat, затем адрес 127.0.0.1:8787.</p>" +
-    "<p>Готовых фотографий здесь нет. На публичный сайт они не выкладывались.</p></section>";
+    "<p>Цифры и фото лежат в вашей базе. Фото в закрытом хранилище: их видит только этот вход. На публичную страницу сайта снимки не попадают.</p>" +
+    "<p>Телефон и другой компьютер показывают тот же журнал после входа этой почтой" + esc(who) + ".</p>" +
+    "<p>Готовых фотографий в журнале нет: снимки нужно добавить к дате и нажать «Сохранить».</p></section>";
 }
 function measuresHTML(entry) {
   const filled = METRICS.filter((m) => entry.values && entry.values[m.id] != null);
@@ -312,26 +354,44 @@ function photoTiles() {
 function editorHTML() {
   const del = draft.isNew ? "" : '<button type="button" class="btn danger" data-action="delete">Удалить дату</button>';
   return "<h1>" + (draft.isNew ? "Новый замер" : esc(longDate(draft.originalDate))) + "</h1>" +
-    '<p class="lede">' + (ui.remote
-      ? "Пустое поле значит, что это место сегодня не мерили. После «Сохранить» цифры попадут в базу, фото — в папку рядом с ней."
-      : "Пустое поле значит, что это место сегодня не мерили. База на компьютере сейчас не открыта, поэтому запись останется в этом браузере.") + "</p>" +
+    '<p class="lede">Пустое поле значит, что это место сегодня не мерили. После «Сохранить» цифры и фото запишутся в журнал. Их увидит любой вход с этой почтой.</p>' +
     '<form class="editor" id="editor-form"><div class="stack">' +
     '<section class="group"><label class="field"><span class="label">Дата</span><input class="date" id="draft-date" type="date" value="' + esc(draft.date) + '" required></label></section>' +
     groupsHTML() +
     '<section class="group"><label class="field"><span class="label">Заметка</span><textarea class="text" id="draft-note">' + esc(draft.note) + "</textarea></label></section>" +
     '<div class="editor-actions"><div>' + del + '</div><div class="right"><button type="button" class="btn" data-action="cancel">Отмена</button><button type="submit" class="btn primary">Сохранить</button></div></div></div>' +
-    '<aside class="photo-panel"><h2>Фото</h2><p class="help">Анфас, профиль и спина. Снимок сжимается и записывается вместе с замером.</p>' +
+    '<aside class="photo-panel"><h2>Фото</h2><p class="help">Анфас, профиль и спина. Снимок сжимается и записывается в закрытое хранилище вместе с замером.</p>' +
     '<div class="drop" id="drop"><strong>Добавить снимки</strong><span class="hint">Перетащите файлы сюда или выберите их на диске</span><button type="button" class="btn" data-action="pick-photos">Выбрать снимки</button><input id="photo-input" type="file" accept="image/*" multiple hidden></div>' +
     '<div id="photo-mount">' + photoTiles() + "</div></aside></form>";
 }
 function shell(body) {
-  return '<main class="sheet"><header class="topbar"><div class="brand">Замеры<span>Журнал обхватов</span></div><div class="actions"><span id="status">' + esc(ui.status) + "</span>" +
+  const who = session && session.user && session.user.email ? session.user.email : "Журнал обхватов";
+  return '<main class="sheet"><header class="topbar"><div class="brand">Замеры<span>' + esc(who) + '</span></div><div class="actions"><span id="status">' + esc(ui.status) + "</span>" +
     '<button type="button" class="btn" data-action="export">Скачать копию</button>' +
     '<button type="button" class="btn" data-action="import">Загрузить копию</button>' +
+    '<button type="button" class="btn" data-action="logout">Выйти</button>' +
     '<button type="button" class="btn primary" data-action="go" data-hash="#/edit">Новый замер</button>' +
     '<input id="import-file" type="file" accept="application/json,.json" hidden></div></header>' + body + "</main>";
 }
+function authHTML() {
+  const signup = authMode === "signup";
+  return '<main class="sheet auth-sheet"><h1>Замеры</h1>' +
+    '<p class="lede">Журнал обхватов и контрольных фото. Один вход открывает его и на компьютере, и на телефоне.</p>' +
+    '<form class="auth" id="auth-form">' +
+    '<label class="field"><span class="label">Почта</span><input id="auth-email" type="email" autocomplete="username" required></label>' +
+    '<label class="field"><span class="label">Пароль</span><input id="auth-password" type="password" autocomplete="' + (signup ? "new-password" : "current-password") + '" minlength="6" required></label>' +
+    '<div class="auth-actions"><button type="submit" class="btn primary">' + (signup ? "Создать аккаунт" : "Войти") + "</button>" +
+    '<button type="button" class="btn" data-action="auth-mode">' + (signup ? "Уже есть аккаунт — войти" : "Нет аккаунта — создать") + "</button></div>" +
+    '<p id="status" class="auth-status">' + esc(ui.status) + "</p></form></main>";
+}
+function showAuth() {
+  document.getElementById("app").innerHTML = authHTML();
+}
 function render() {
+  if (!session) {
+    showAuth();
+    return;
+  }
   const y = window.scrollY;
   document.getElementById("app").innerHTML = shell(draft ? editorHTML() : journalHTML());
   if (!draft) window.scrollTo(0, y);
@@ -463,14 +523,13 @@ function blobToDataUrl(blob) {
 }
 async function exportState() {
   const copy = structuredClone(state);
-  if (ui.remote) {
-    for (const entry of copy.entries) {
-      for (const photo of entry.photos || []) {
-        if (!photo.url || photo.dataUrl) continue;
+  for (const entry of copy.entries) {
+    for (const photo of entry.photos || []) {
+      if (!photo.dataUrl && photo.url) {
         const res = await fetch(photo.url);
         photo.dataUrl = await blobToDataUrl(await res.blob());
-        delete photo.url;
       }
+      delete photo.url;
     }
   }
   const blob = new Blob([JSON.stringify(copy, null, 2)], { type: "application/json" });
@@ -492,7 +551,7 @@ async function importState(file) {
     state = data;
     dirty = false;
     const ok = await persist();
-    setStatus(ok ? (ui.remote ? "Копия записана в базу" : "Копия загружена в этот браузер") : "Копия не записалась");
+    setStatus(ok ? "Копия записана в журнал" : "Копия не записалась");
     location.hash = "#/";
     route();
   } catch (err) {
@@ -504,7 +563,19 @@ async function onClick(event) {
   const btn = event.target.closest("[data-action]");
   if (btn) {
     const action = btn.getAttribute("data-action");
-    if (action === "go") go(btn.getAttribute("data-hash"));
+    if (action === "auth-mode") {
+      const email = document.getElementById("auth-email");
+      const typed = email ? email.value : "";
+      authMode = authMode === "signup" ? "login" : "signup";
+      ui.status = "";
+      showAuth();
+      const next = document.getElementById("auth-email");
+      if (next) next.value = typed;
+    } else if (action === "logout") {
+      if (dirty && !confirm("Есть несохранённые изменения. Выйти без сохранения?")) return;
+      dirty = false;
+      await sb.auth.signOut();
+    } else if (action === "go") go(btn.getAttribute("data-hash"));
     else if (action === "cancel") go("#/");
     else if (action === "export") exportState();
     else if (action === "import") document.getElementById("import-file").click();
@@ -583,11 +654,67 @@ app.addEventListener("dragleave", onDrag);
 app.addEventListener("drop", onDrag);
 app.addEventListener("submit", (event) => {
   if (event.target.id === "editor-form") saveDraft(event);
+  if (event.target.id === "auth-form") submitAuth(event);
 });
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => {
+  if (session) route();
+});
 window.addEventListener("beforeunload", (event) => {
   if (!dirty) return;
   event.preventDefault();
   event.returnValue = "";
 });
-loadState().then(route);
+async function submitAuth(event) {
+  event.preventDefault();
+  const email = document.getElementById("auth-email").value.trim();
+  const password = document.getElementById("auth-password").value;
+  setStatus(authMode === "signup" ? "Создаю аккаунт…" : "Вхожу…");
+  const result = authMode === "signup"
+    ? await sb.auth.signUp({ email, password })
+    : await sb.auth.signInWithPassword({ email, password });
+  if (result.error) {
+    setStatus(authError(result.error));
+    return;
+  }
+  if (authMode === "signup" && !result.data.session) {
+    setStatus("Аккаунт создан. Войдите этой почтой.");
+    authMode = "login";
+    showAuth();
+    const field = document.getElementById("auth-email");
+    if (field) field.value = email;
+  }
+}
+async function openJournal() {
+  if (opening) return opening;
+  opening = (async () => {
+    ui.status = "Открываю журнал…";
+    render();
+    try {
+      await loadState();
+      ui.status = "";
+      route();
+    } catch (err) {
+      state = { entries: [] };
+      ui.status = "Журнал не открылся. Обновите страницу.";
+      render();
+    }
+  })();
+  try {
+    await opening;
+  } finally {
+    opening = null;
+  }
+}
+sb.auth.onAuthStateChange((event, next) => {
+  session = next;
+  if (!next) {
+    state = { entries: [] };
+    draft = null;
+    dirty = false;
+    knownPaths = new Set();
+    if (event === "INITIAL_SESSION" || event === "SIGNED_OUT") ui.status = "";
+    showAuth();
+    return;
+  }
+  if (event === "INITIAL_SESSION" || event === "SIGNED_IN") openJournal();
+});
