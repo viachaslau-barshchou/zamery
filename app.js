@@ -49,7 +49,8 @@ let authMode = "login";
 let knownPaths = new Set();
 let opening = null;
 let revision = 0;
-const ui = { status: "", prefs: { goal_metric: "", goal_value: null, remind_weekday: null } };
+const PAGE_SIZE = 5;
+const ui = { status: "", prefs: { goal_metric: "", goal_value: null, remind_weekday: null }, journalPage: null };
 const WEEKDAYS = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"];
 let comparePick = { left: "", right: "" };
 const sb = window.supabase.createClient(window.ZAMERY_CONFIG.url, window.ZAMERY_CONFIG.key);
@@ -311,15 +312,43 @@ function emptyHTML(title) {
   return "<h1>" + esc(title) + "</h1><section class=\"remind\"><p>Замеров пока нет.</p>" +
     '<button type="button" class="btn primary" data-action="go" data-hash="#/edit">Добавить замер</button></section>';
 }
+function pageForDate(date) {
+  const index = sorted().findIndex((entry) => entry.date === date);
+  if (index < 0) return null;
+  return Math.floor(index / PAGE_SIZE) + 1;
+}
+function pagerHTML(page, pages, total) {
+  if (pages < 2) return "";
+  const start = Math.max(1, Math.min(page - 2, pages - 4));
+  const end = Math.min(pages, start + 4);
+  let numbers = "";
+  for (let i = start; i <= end; i++) {
+    numbers += '<button type="button" class="btn' + (i === page ? " on" : "") + '" data-action="page" data-page="' + i + '">' + i + "</button>";
+  }
+  const from = (page - 1) * PAGE_SIZE + 1;
+  const to = Math.min(page * PAGE_SIZE, total);
+  return '<nav class="pager">' +
+    '<button type="button" class="btn" data-action="page" data-page="' + (page - 1) + '"' + (page === 1 ? " disabled" : "") + ">Назад</button>" +
+    numbers +
+    '<button type="button" class="btn" data-action="page" data-page="' + (page + 1) + '"' + (page === pages ? " disabled" : "") + ">Дальше</button>" +
+    '<span class="count">' + from + "–" + to + " из " + total + "</span></nav>";
+}
 function journalHTML() {
-  if (!sorted().length) return emptyHTML("Журнал");
-  const items = sorted().map((e) => {
+  const list = sorted();
+  if (!list.length) return emptyHTML("Журнал");
+  const pages = Math.ceil(list.length / PAGE_SIZE);
+  let page = ui.journalPage == null ? pages : ui.journalPage;
+  if (page < 1) page = 1;
+  if (page > pages) page = pages;
+  ui.journalPage = page;
+  const items = list.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map((e) => {
     return '<article class="entry"><div class="entry-head"><div><h2>' + esc(longDate(e.date)) + valueChip(e, "weight") + valueChip(e, "fat") + '</h2><span class="badge">' + esc(KIND_LABEL[e.kind] || "Запись") + '</span></div>' +
       '<button type="button" class="btn" data-action="go" data-hash="#/edit/' + esc(e.date) + '">Изменить</button></div>' +
       measuresHTML(e) + (e.note ? '<p class="note">' + esc(e.note) + "</p>" : "") + shotsHTML(e) + "</article>";
   }).join("");
+  const pager = pagerHTML(page, pages, list.length);
   return "<h1>Журнал</h1><p class=\"lede\">Каждая дата — отдельная запись: вес, обхваты и фото к ним.</p>" +
-    reminderHTML() + '<div class="list">' + items + "</div>";
+    reminderHTML() + pager + '<div class="list">' + items + "</div>" + pager;
 }
 function series(id) {
   return sorted().filter((entry) => entry.values && entry.values[id] != null).map((entry) => ({
@@ -704,6 +733,7 @@ async function saveDraft(event) {
     dirty = true;
     return;
   }
+  ui.journalPage = pageForDate(entry.date);
   location.hash = "#/";
 }
 async function onClick(event) {
@@ -723,7 +753,11 @@ async function onClick(event) {
       dirty = false;
       await sb.auth.signOut();
     } else if (action === "go") go(btn.getAttribute("data-hash"));
-    else if (action === "cancel") go("#/");
+    else if (action === "page" && !btn.disabled) {
+      ui.journalPage = Number(btn.getAttribute("data-page"));
+      render();
+      window.scrollTo(0, 0);
+    } else if (action === "cancel") go("#/");
     else if (action === "pick-photos") document.getElementById("photo-input").click();
     else if (action === "remove-photo" && draft) {
       draft.photos = draft.photos.filter((p) => p.id !== btn.getAttribute("data-photo"));
@@ -738,6 +772,7 @@ async function onClick(event) {
         dirty = true;
         return;
       }
+      ui.journalPage = null;
       location.hash = "#/";
     }
     return;

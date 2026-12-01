@@ -74,6 +74,10 @@ img { max-width: 100%; }
 .btn.on { background: #efe8dc; }
 .btn.danger { border-color: var(--terra); color: var(--terra); background: #fff; }
 .btn:hover { background: #f3eee6; }
+.btn:disabled, .btn:disabled:hover { opacity: 0.4; cursor: default; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 14px; }
+.pager .count { margin-left: auto; color: var(--muted); font-size: 13px; font-weight: 700; }
+.list + .pager { margin-top: 14px; margin-bottom: 0; }
 .btn.primary:hover { background: #322c26; color: #fff; }
 .btn.danger:hover { background: #f8ece8; color: var(--terra); }
 h1 {
