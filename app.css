@@ -106,7 +106,21 @@ h2 {
 .store p { margin: 0 0 8px; }
 .store p:last-child { margin: 0; }
 .list { display: flex; flex-direction: column; gap: 14px; }
-.entry { padding: 16px 18px 18px; }
+.entry { padding: 0; }
+.entry summary { list-style: none; cursor: pointer; padding: 16px 18px; }
+.entry summary::-webkit-details-marker { display: none; }
+.entry summary::marker { content: ""; }
+.entry-tools { display: flex; align-items: center; gap: 10px; }
+.chevron {
+  width: 9px;
+  height: 9px;
+  border-right: 2px solid var(--ink);
+  border-bottom: 2px solid var(--ink);
+  transform: rotate(45deg);
+  margin-bottom: 4px;
+}
+details[open] .chevron { transform: rotate(225deg); margin-top: 4px; margin-bottom: 0; }
+.entry-body { padding: 0 18px 18px; }
 .entry-head {
   display: flex;
   justify-content: space-between;

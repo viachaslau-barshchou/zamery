@@ -93,6 +93,9 @@ function poseLabel(id) {
 function sorted() {
   return state.entries.slice().sort((a, b) => a.date.localeCompare(b.date));
 }
+function newest() {
+  return state.entries.slice().sort((a, b) => b.date.localeCompare(a.date));
+}
 function entryByDate(date) {
   return state.entries.find((e) => e.date === date) || null;
 }
@@ -313,7 +316,7 @@ function emptyHTML(title) {
     '<button type="button" class="btn primary" data-action="go" data-hash="#/edit">Добавить замер</button></section>';
 }
 function pageForDate(date) {
-  const index = sorted().findIndex((entry) => entry.date === date);
+  const index = newest().findIndex((entry) => entry.date === date);
   if (index < 0) return null;
   return Math.floor(index / PAGE_SIZE) + 1;
 }
@@ -334,17 +337,17 @@ function pagerHTML(page, pages, total) {
     '<span class="count">' + from + "–" + to + " из " + total + "</span></nav>";
 }
 function journalHTML() {
-  const list = sorted();
+  const list = newest();
   if (!list.length) return emptyHTML("Журнал");
   const pages = Math.ceil(list.length / PAGE_SIZE);
-  let page = ui.journalPage == null ? pages : ui.journalPage;
+  let page = ui.journalPage == null ? 1 : ui.journalPage;
   if (page < 1) page = 1;
   if (page > pages) page = pages;
   ui.journalPage = page;
   const items = list.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map((e) => {
-    return '<article class="entry"><div class="entry-head"><div><h2>' + esc(longDate(e.date)) + valueChip(e, "weight") + valueChip(e, "fat") + '</h2><span class="badge">' + esc(KIND_LABEL[e.kind] || "Запись") + '</span></div>' +
-      '<button type="button" class="btn" data-action="go" data-hash="#/edit/' + esc(e.date) + '">Изменить</button></div>' +
-      measuresHTML(e) + (e.note ? '<p class="note">' + esc(e.note) + "</p>" : "") + shotsHTML(e) + "</article>";
+    return '<article class="entry"><details><summary><div class="entry-head"><div><h2>' + esc(longDate(e.date)) + valueChip(e, "weight") + valueChip(e, "fat") + '</h2><span class="badge">' + esc(KIND_LABEL[e.kind] || "Запись") + '</span></div>' +
+      '<div class="entry-tools"><button type="button" class="btn" data-action="go" data-hash="#/edit/' + esc(e.date) + '">Изменить</button><span class="chevron" aria-hidden="true"></span></div></div></summary><div class="entry-body">' +
+      measuresHTML(e) + (e.note ? '<p class="note">' + esc(e.note) + "</p>" : "") + shotsHTML(e) + "</div></details></article>";
   }).join("");
   const pager = pagerHTML(page, pages, list.length);
   return "<h1>Журнал</h1><p class=\"lede\">Каждая дата — отдельная запись: вес, обхваты и фото к ним.</p>" +
@@ -752,7 +755,10 @@ async function onClick(event) {
       if (dirty && !confirm("Есть несохранённые изменения. Выйти без сохранения?")) return;
       dirty = false;
       await sb.auth.signOut();
-    } else if (action === "go") go(btn.getAttribute("data-hash"));
+    } else if (action === "go") {
+      if (btn.closest("summary")) event.preventDefault();
+      go(btn.getAttribute("data-hash"));
+    }
     else if (action === "page" && !btn.disabled) {
       ui.journalPage = Number(btn.getAttribute("data-page"));
       render();
