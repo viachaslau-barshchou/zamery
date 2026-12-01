@@ -49,7 +49,18 @@ let authMode = "login";
 let knownPaths = new Set();
 let opening = null;
 let revision = 0;
+let saving = false;
+let loading = false;
+let loadFailed = false;
+let signedAt = 0;
+let appliedHash = location.hash || "#/";
+let revertingHash = false;
+let triedResign = false;
 const PAGE_SIZE = 5;
+const PHOTO_MAX_EDGE = 1400;
+const PHOTO_MAX_BYTES = 180 * 1024;
+const PHOTO_QUALITY = 0.82;
+const PHOTO_MIN_QUALITY = 0.58;
 const ui = { status: "", prefs: { goal_metric: "", goal_value: null, remind_weekday: null }, journalPage: null };
 const WEEKDAYS = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"];
 let comparePick = { left: "", right: "" };
@@ -100,22 +111,26 @@ function entryByDate(date) {
   return state.entries.find((e) => e.date === date) || null;
 }
 function ensure(entry) {
-  entry.values = entry.values || {};
+  const values = entry.values && typeof entry.values === "object" ? entry.values : {};
+  const clean = {};
+  METRICS.forEach((metric) => {
+    const n = Number(values[metric.id]);
+    if (values[metric.id] != null && values[metric.id] !== "" && Number.isFinite(n)) clean[metric.id] = n;
+  });
+  entry.values = clean;
   entry.photos = Array.isArray(entry.photos) ? entry.photos : [];
   entry.note = entry.note || "";
   entry.kind = entry.kind || "measure";
-  delete entry.uncertain;
 }
 function hasValues(values) {
   return METRICS.some((m) => values && values[m.id] != null);
 }
-function resolveKind(previous, values, photos) {
+function resolveKind(values, photos) {
   const valuesOn = hasValues(values);
   const photosOn = photos && photos.length > 0;
   if (valuesOn && photosOn) return "both";
   if (photosOn) return "photo";
-  if (valuesOn) return previous === "photo" || previous === "both" ? "both" : "measure";
-  return previous || "measure";
+  return "measure";
 }
 function previousValue(date, id, skipDate) {
   const list = sorted().filter((e) => e.date !== skipDate && e.date < date && e.values[id] != null);
@@ -124,7 +139,40 @@ function previousValue(date, id, skipDate) {
   return { date: last.date, value: last.values[id] };
 }
 function photoSrc(photo) {
-  return photo.url || photo.dataUrl || "";
+  return photo.url || photo.previewUrl || photo.dataUrl || "";
+}
+function newId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = Math.random() * 16 | 0;
+    return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16);
+  });
+}
+function cloneEntry(entry) {
+  return {
+    date: entry.date,
+    kind: entry.kind,
+    note: entry.note || "",
+    values: Object.assign({}, entry.values || {}),
+    photos: (entry.photos || []).map((photo) => Object.assign({}, photo))
+  };
+}
+function snapshotState() {
+  return { entries: state.entries.map(cloneEntry), knownPaths: new Set(knownPaths) };
+}
+function restoreState(snap) {
+  state.entries = snap.entries;
+  knownPaths = new Set(snap.knownPaths);
+}
+function releaseUnsavedPreviews() {
+  if (!draft) return;
+  const live = new Set();
+  state.entries.forEach((entry) => (entry.photos || []).forEach((photo) => {
+    if (photo.previewUrl) live.add(photo.previewUrl);
+  }));
+  draft.photos.forEach((photo) => {
+    if (photo.previewUrl && !live.has(photo.previewUrl)) URL.revokeObjectURL(photo.previewUrl);
+  });
 }
 function nextPose(photos) {
   const used = new Set(photos.map((p) => p.pose));
@@ -160,16 +208,21 @@ async function signPhotos(entries) {
   entries.forEach((entry) => (entry.photos || []).forEach((photo) => {
     if (photo.path) photos.push(photo);
   }));
-  if (!photos.length) return;
-  const { data, error } = await sb.storage.from("photos").createSignedUrls(photos.map((p) => p.path), 60 * 60 * 12);
-  if (error) throw error;
-  const byPath = {};
-  (data || []).forEach((item) => {
-    if (item && item.signedUrl) byPath[item.path] = item.signedUrl;
-  });
-  photos.forEach((photo) => {
-    if (byPath[photo.path]) photo.url = byPath[photo.path];
-  });
+  if (!photos.length) {
+    signedAt = Date.now();
+    return;
+  }
+  const chunkSize = 50;
+  for (let i = 0; i < photos.length; i += chunkSize) {
+    const chunk = photos.slice(i, i + chunkSize);
+    const { data, error } = await sb.storage.from("photos").createSignedUrls(chunk.map((photo) => photo.path), 60 * 60 * 12);
+    if (error) throw error;
+    (data || []).forEach((item, index) => {
+      const url = item && (item.signedUrl || item.signedURL);
+      if (url && chunk[index]) chunk[index].url = url;
+    });
+  }
+  signedAt = Date.now();
 }
 async function ensureAccount() {
   const { data: account, error: accountError } = await sb.from("account").select("user_id").maybeSingle();
@@ -183,7 +236,10 @@ async function loadState() {
   await ensureAccount();
   const { data, error } = await sb.from("entries").select("date,kind,note,values,photos").order("date");
   if (error) throw error;
-  if (seen !== revision) return;
+  if (seen !== revision) {
+    await loadPrefs();
+    return false;
+  }
   state = {
     entries: (data || []).map((row) => ({
       date: row.date,
@@ -199,7 +255,9 @@ async function loadState() {
     if (photo.path) knownPaths.add(photo.path);
   }));
   await signPhotos(state.entries);
+  const fresh = seen === revision;
   await loadPrefs();
+  return fresh;
 }
 async function loadPrefs() {
   const { data, error } = await sb.from("account").select("goal_metric, goal_value, remind_weekday").maybeSingle();
@@ -211,71 +269,105 @@ async function loadPrefs() {
   };
 }
 async function savePrefs(patch) {
+  const previous = {
+    goal_metric: ui.prefs.goal_metric,
+    goal_value: ui.prefs.goal_value,
+    remind_weekday: ui.prefs.remind_weekday
+  };
   ui.prefs = Object.assign({}, ui.prefs, patch);
   const { error } = await sb.from("account").update({
     goal_metric: ui.prefs.goal_metric || null,
     goal_value: ui.prefs.goal_value,
     remind_weekday: ui.prefs.remind_weekday
   }).eq("user_id", session.user.id);
-  if (error) throw error;
+  if (error) {
+    ui.prefs = previous;
+    throw error;
+  }
 }
 function goalValue(metricId) {
   if (!ui.prefs || ui.prefs.goal_metric !== metricId || ui.prefs.goal_value == null) return null;
   const value = Number(ui.prefs.goal_value);
   return Number.isFinite(value) ? value : null;
 }
-async function persist() {
+function entryRow(entry) {
+  return {
+    user_id: session.user.id,
+    date: entry.date,
+    kind: entry.kind,
+    note: entry.note || "",
+    values: entry.values || {},
+    photos: (entry.photos || []).filter((photo) => photo.path).map(storedPhoto)
+  };
+}
+function photoBody(photo) {
+  if (photo.blob) return photo.blob;
+  if (photo.dataUrl) return dataUrlToBlob(photo.dataUrl);
+  return null;
+}
+async function writeChange({ upsertEntries, deleteDates }) {
+  const uploaded = [];
+  let committed = false;
   revision += 1;
   try {
-    for (const entry of state.entries) {
-      for (const photo of entry.photos) {
-        if (!photo.dataUrl) continue;
+    for (const entry of upsertEntries || []) {
+      for (const photo of entry.photos || []) {
+        const body = photoBody(photo);
+        if (!body) continue;
         photo.path = ownPath(photo);
-        const { error } = await sb.storage.from("photos").upload(photo.path, dataUrlToBlob(photo.dataUrl), {
+        const { error } = await sb.storage.from("photos").upload(photo.path, body, {
           contentType: "image/jpeg",
           upsert: true
         });
         if (error) throw error;
+        uploaded.push(photo.path);
         knownPaths.add(photo.path);
+        delete photo.blob;
         delete photo.dataUrl;
       }
     }
-    const rows = state.entries.map((entry) => ({
-      user_id: session.user.id,
-      date: entry.date,
-      kind: entry.kind,
-      note: entry.note || "",
-      values: entry.values || {},
-      photos: (entry.photos || []).filter((photo) => photo.path).map(storedPhoto)
-    }));
-    if (rows.length) {
-      const { error } = await sb.from("entries").upsert(rows, { onConflict: "user_id,date" });
+    if (upsertEntries && upsertEntries.length) {
+      const { error } = await sb.from("entries").upsert(upsertEntries.map(entryRow), { onConflict: "user_id,date" });
       if (error) throw error;
     }
-    const { data: existing, error: listError } = await sb.from("entries").select("date");
-    if (listError) throw listError;
-    const keep = new Set(state.entries.map((entry) => entry.date));
-    const gone = (existing || []).map((row) => row.date).filter((date) => !keep.has(date));
-    if (gone.length) {
-      const { error } = await sb.from("entries").delete().in("date", gone);
+    const removing = (deleteDates || []).filter((date) => !state.entries.some((entry) => entry.date === date));
+    if (removing.length) {
+      const { error } = await sb.from("entries").delete().in("date", removing);
       if (error) throw error;
     }
-    const nextPaths = new Set();
-    state.entries.forEach((entry) => entry.photos.forEach((photo) => {
-      if (photo.path) nextPaths.add(photo.path);
+    committed = true;
+    const live = new Set();
+    state.entries.forEach((entry) => (entry.photos || []).forEach((photo) => {
+      if (photo.path) live.add(photo.path);
     }));
-    const stale = [...knownPaths].filter((path) => !nextPaths.has(path));
+    const stale = [...knownPaths].filter((path) => !live.has(path));
     if (stale.length) {
       const { error } = await sb.storage.from("photos").remove(stale);
-      if (error) throw error;
+      if (error) console.error(error);
+      else knownPaths = live;
+    } else {
+      knownPaths = live;
     }
-    knownPaths = nextPaths;
-    await signPhotos(state.entries);
+    try {
+      await signPhotos(state.entries);
+      state.entries.forEach((entry) => (entry.photos || []).forEach((photo) => {
+        if (photo.previewUrl && photo.url) {
+          URL.revokeObjectURL(photo.previewUrl);
+          delete photo.previewUrl;
+        }
+      }));
+    } catch (err) {
+      console.error(err);
+    }
     setStatus("Записано в журнал");
-    return true;
+    return { ok: true, committed: true };
   } catch (err) {
+    console.error(err);
+    if (!committed && uploaded.length) {
+      await sb.storage.from("photos").remove(uploaded).catch((cleanupErr) => console.error(cleanupErr));
+    }
     setStatus("Журнал не записал изменения");
-    return false;
+    return { ok: false, committed };
   }
 }
 function setStatus(text) {
@@ -441,10 +533,13 @@ function chartSVG(title, ids) {
   }
   let grid = axis(units[0], "left");
   if (units[1]) grid += axis(units[1], "right");
-  const guides = dates.map((date) => {
+  const labelEvery = Math.max(1, Math.ceil(dates.length / 8));
+  const guides = dates.map((date, index) => {
     const x = xOf(date);
-    return '<line x1="' + x.toFixed(1) + '" y1="' + pad.t + '" x2="' + x.toFixed(1) + '" y2="' + (H - pad.b) + '" stroke="#eee6dc" stroke-width="1"></line>' +
-      '<text x="' + x.toFixed(1) + '" y="' + (H - 14) + '" text-anchor="middle" font-size="11" fill="#6f685e">' + esc(shortDate(date)) + "</text>";
+    const showLabel = index % labelEvery === 0 || index === dates.length - 1;
+    const line = '<line x1="' + x.toFixed(1) + '" y1="' + pad.t + '" x2="' + x.toFixed(1) + '" y2="' + (H - pad.b) + '" stroke="#eee6dc" stroke-width="1"></line>';
+    if (!showLabel) return line;
+    return line + '<text x="' + x.toFixed(1) + '" y="' + (H - 14) + '" text-anchor="middle" font-size="11" fill="#6f685e">' + esc(shortDate(date)) + "</text>";
   }).join("");
   const goals = present.map((row) => {
     const goal = goalValue(row.metric.id);
@@ -610,26 +705,43 @@ function authHTML() {
 function showAuth() {
   document.getElementById("app").innerHTML = authHTML();
 }
+function screenHTML() {
+  if (loading && !state.entries.length && !draft) return "<h1>Журнал</h1><p class=\"lede\">Открываю журнал…</p>";
+  if (loadFailed && !draft) return "<h1>Журнал</h1><p class=\"lede\">Журнал не открылся. Обновите страницу.</p>";
+  if (draft) return editorHTML();
+  const hash = location.hash || "#/";
+  if (hash === "#/trends") return trendsHTML();
+  if (hash === "#/compare") return compareHTML();
+  return journalHTML();
+}
 function render() {
   if (!session) {
     showAuth();
     return;
   }
   const y = window.scrollY;
-  const hash = location.hash || "#/";
-  const body = draft ? editorHTML() : (hash === "#/trends" ? trendsHTML() : (hash === "#/compare" ? compareHTML() : journalHTML()));
-  document.getElementById("app").innerHTML = shell(body);
+  document.getElementById("app").innerHTML = shell(screenHTML());
   if (!draft) window.scrollTo(0, y);
 }
 
 function go(hash) {
-  if (dirty && !confirm("Есть несохранённые изменения. Уйти без сохранения?")) return;
-  dirty = false;
-  if (location.hash === hash) route();
-  else location.hash = hash;
+  const current = location.hash || "#/";
+  if (current === hash) {
+    if (dirty && !confirm("Есть несохранённые изменения. Уйти без сохранения?")) return;
+    dirty = false;
+    route();
+    return;
+  }
+  location.hash = hash;
 }
 function route() {
   const hash = location.hash || "#/";
+  if (hash.startsWith("#/edit/") && !entryByDate(hash.slice("#/edit/".length))) {
+    location.hash = "#/edit";
+    return;
+  }
+  appliedHash = hash;
+  if (draft) releaseUnsavedPreviews();
   if (hash === "#/edit") {
     draft = blankDraft();
     dirty = false;
@@ -661,49 +773,135 @@ function draftFrom(entry) {
   };
 }
 
-async function compress(file) {
-  const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
-  const max = 1400;
-  const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(bmp.width * scale));
-  canvas.height = Math.max(1, Math.round(bmp.height * scale));
-  canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
-  bmp.close();
-  return canvas.toDataURL("image/jpeg", 0.82);
+function encodeJpeg(canvas, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (!blob) reject(new Error("jpeg"));
+      else resolve(blob);
+    }, "image/jpeg", quality);
+  });
 }
+async function decodeImage(file) {
+  if (file.size > 40 * 1024 * 1024) throw new Error("too-large");
+  try {
+    return await createImageBitmap(file, { imageOrientation: "from-image" });
+  } catch (err) {
+    return await createImageBitmap(file);
+  }
+}
+async function compress(file) {
+  const bmp = await decodeImage(file);
+  try {
+    const longest = Math.max(bmp.width, bmp.height);
+    const fit = longest > PHOTO_MAX_EDGE ? PHOTO_MAX_EDGE / longest : 1;
+    let width = Math.max(1, Math.round(bmp.width * fit));
+    let height = Math.max(1, Math.round(bmp.height * fit));
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    let blob = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      canvas.width = width;
+      canvas.height = height;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(bmp, 0, 0, width, height);
+      let quality = PHOTO_QUALITY;
+      blob = await encodeJpeg(canvas, quality);
+      while (blob.size > PHOTO_MAX_BYTES && quality - 0.08 >= PHOTO_MIN_QUALITY - 1e-6) {
+        quality = Math.round((quality - 0.08) * 100) / 100;
+        blob = await encodeJpeg(canvas, quality);
+      }
+      if (blob.size <= PHOTO_MAX_BYTES) break;
+      const nextW = Math.max(1, Math.round(width * 0.85));
+      const nextH = Math.max(1, Math.round(height * 0.85));
+      if (Math.max(nextW, nextH) < 800 || (nextW === width && nextH === height)) break;
+      width = nextW;
+      height = nextH;
+    }
+    return blob;
+  } finally {
+    bmp.close();
+  }
+}
+let acceptingPhotos = false;
 async function addFiles(fileList) {
   const files = Array.from(fileList || []).filter((f) => f.type.startsWith("image/"));
   if (!files.length) {
     setStatus("Нужны файлы изображений");
     return;
   }
+  if (saving || acceptingPhotos || !draft) return;
+  const target = draft;
+  acceptingPhotos = true;
   setStatus("Сжимаю фото…");
-  for (const file of files) {
-    try {
-      draft.photos.push({
-        id: crypto.randomUUID(),
-        pose: nextPose(draft.photos),
-        name: file.name,
-        dataUrl: await compress(file)
-      });
-    } catch (err) {
-      setStatus("Не открылся файл " + file.name);
+  let added = 0;
+  let failed = 0;
+  try {
+    for (const file of files) {
+      try {
+        const blob = await compress(file);
+        target.photos.push({
+          id: newId(),
+          pose: nextPose(target.photos),
+          name: file.name,
+          blob,
+          previewUrl: URL.createObjectURL(blob)
+        });
+        added += 1;
+      } catch (err) {
+        console.error(err);
+        failed += 1;
+      }
     }
+    if (draft !== target) {
+      target.photos.forEach((photo) => {
+        if (photo.previewUrl) URL.revokeObjectURL(photo.previewUrl);
+      });
+      return;
+    }
+    const mount = document.getElementById("photo-mount");
+    if (added && mount) {
+      dirty = true;
+      mount.innerHTML = photoTiles();
+    }
+    if (added && failed) setStatus("Часть снимков не открылась. Остальные добавлены — нажмите «Сохранить», иначе они не запишутся.");
+    else if (added) setStatus("Снимки добавлены. Нажмите «Сохранить», иначе они не запишутся.");
+    else setStatus("Не получилось открыть эти снимки");
+  } finally {
+    acceptingPhotos = false;
   }
-  dirty = true;
-  const mount = document.getElementById("photo-mount");
-  if (mount) mount.innerHTML = photoTiles();
-  setStatus("Снимки добавлены. Нажмите «Сохранить», иначе они не запишутся.");
 }
 function readDraftFromForm() {
   draft.date = document.getElementById("draft-date").value;
   draft.note = document.getElementById("draft-note").value;
 }
+function refreshMetricHints() {
+  if (!draft) return;
+  document.querySelectorAll("[data-metric]").forEach((input) => {
+    const id = input.getAttribute("data-metric");
+    const prev = previousValue(draft.date || "9999-99-99", id, draft.originalDate);
+    const field = input.closest(".field");
+    if (!field) return;
+    let hint = field.querySelector(".hint");
+    if (!prev) {
+      if (hint) hint.remove();
+      return;
+    }
+    if (!hint) {
+      hint = document.createElement("span");
+      hint.className = "hint";
+      field.appendChild(hint);
+    }
+    hint.textContent = "Прошлый замер " + fmt(prev.value) + " " + unitOf(id) + ", " + shortDate(prev.date);
+  });
+}
 async function saveDraft(event) {
   event.preventDefault();
+  if (saving || !draft) return;
   readDraftFromForm();
-  if (!draft.date) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(draft.date || "")) {
     setStatus("Нужна дата");
     return;
   }
@@ -718,28 +916,37 @@ async function saveDraft(event) {
   }
   const entry = {
     date: draft.date,
-    kind: resolveKind(draft.kind, draft.values, draft.photos),
+    kind: resolveKind(draft.values, draft.photos),
     note: draft.note.trim(),
-    values: draft.values,
-    photos: draft.photos
+    values: Object.assign({}, draft.values),
+    photos: draft.photos.map((photo) => Object.assign({}, photo))
   };
   ensure(entry);
-  if (draft.originalDate && draft.originalDate !== draft.date) {
-    state.entries = state.entries.filter((e) => e.date !== draft.originalDate);
-  }
-  const index = state.entries.findIndex((e) => e.date === entry.date);
+  const deleteDates = draft.originalDate && draft.originalDate !== draft.date ? [draft.originalDate] : [];
+  const snap = snapshotState();
+  saving = true;
+  const button = event.target.querySelector("button[type=submit]");
+  if (button) button.disabled = true;
+  setStatus("Записываю…");
+  if (deleteDates.length) state.entries = state.entries.filter((item) => !deleteDates.includes(item.date));
+  const index = state.entries.findIndex((item) => item.date === entry.date);
   if (index >= 0) state.entries[index] = entry;
   else state.entries.push(entry);
-  dirty = false;
-  const ok = await persist();
-  if (!ok) {
+  const result = await writeChange({ upsertEntries: [entry], deleteDates });
+  saving = false;
+  if (!result.ok) {
+    if (!result.committed) restoreState(snap);
     dirty = true;
+    if (button) button.disabled = false;
     return;
   }
+  dirty = false;
   ui.journalPage = pageForDate(entry.date);
   location.hash = "#/";
 }
 async function onClick(event) {
+  if (event.target.id === "photo-input") return;
+  if (saving) return;
   const btn = event.target.closest("[data-action]");
   if (btn) {
     const action = btn.getAttribute("data-action");
@@ -754,6 +961,7 @@ async function onClick(event) {
     } else if (action === "logout") {
       if (dirty && !confirm("Есть несохранённые изменения. Выйти без сохранения?")) return;
       dirty = false;
+      releaseUnsavedPreviews();
       await sb.auth.signOut();
     } else if (action === "go") {
       if (btn.closest("summary")) event.preventDefault();
@@ -766,27 +974,38 @@ async function onClick(event) {
     } else if (action === "cancel") go("#/");
     else if (action === "pick-photos") document.getElementById("photo-input").click();
     else if (action === "remove-photo" && draft) {
-      draft.photos = draft.photos.filter((p) => p.id !== btn.getAttribute("data-photo"));
+      const id = btn.getAttribute("data-photo");
+      const photo = draft.photos.find((item) => item.id === id);
+      draft.photos = draft.photos.filter((item) => item.id !== id);
+      if (photo && photo.previewUrl) URL.revokeObjectURL(photo.previewUrl);
       dirty = true;
-      document.getElementById("photo-mount").innerHTML = photoTiles();
+      const mount = document.getElementById("photo-mount");
+      if (mount) mount.innerHTML = photoTiles();
     } else if (action === "delete" && draft && !draft.isNew) {
       if (!confirm("Удалить " + longDate(draft.originalDate) + "?")) return;
-      state.entries = state.entries.filter((e) => e.date !== draft.originalDate);
-      dirty = false;
-      const ok = await persist();
-      if (!ok) {
+      const removedDate = draft.originalDate;
+      const snap = snapshotState();
+      saving = true;
+      state.entries = state.entries.filter((entry) => entry.date !== removedDate);
+      const result = await writeChange({ upsertEntries: [], deleteDates: [removedDate] });
+      saving = false;
+      if (!result.ok) {
+        if (!result.committed) restoreState(snap);
         dirty = true;
         return;
       }
-      ui.journalPage = null;
+      dirty = false;
       location.hash = "#/";
     }
     return;
   }
-  if (event.target.closest("#drop")) document.getElementById("photo-input").click();
+  if (event.target.closest("#drop")) {
+    const input = document.getElementById("photo-input");
+    if (input) input.click();
+  }
 }
 function onInput(event) {
-  if (!draft) return;
+  if (!draft || saving) return;
   const t = event.target;
   if (t.matches("[data-metric]")) {
     const id = t.getAttribute("data-metric");
@@ -800,6 +1019,7 @@ function onInput(event) {
   }
 }
 function onChange(event) {
+  if (saving) return;
   const t = event.target;
   if (t.id === "compare-left" || t.id === "compare-right") {
     comparePick[t.id === "compare-left" ? "left" : "right"] = t.value;
@@ -815,19 +1035,26 @@ function onChange(event) {
     }).then(() => {
       setStatus("Цель сохранена");
       render();
-    }).catch(() => setStatus("Цель не сохранилась"));
+    }).catch(() => {
+      setStatus("Цель не сохранилась");
+      render();
+    });
     return;
   }
   if (t.id === "remind-day") {
     const day = t.value === "" ? null : Number(t.value);
     if (day != null && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
-    savePrefs({ remind_weekday: day }).then(() => setStatus("День напоминания сохранён")).catch(() => setStatus("День не сохранился"));
+    savePrefs({ remind_weekday: day }).then(() => setStatus("День напоминания сохранён")).catch(() => {
+      setStatus("День не сохранился");
+      render();
+    });
     return;
   }
   if (!draft) return;
   if (t.id === "draft-date") {
     draft.date = t.value;
     dirty = true;
+    refreshMetricHints();
     const mount = document.getElementById("photo-mount");
     if (mount) mount.innerHTML = photoTiles();
   } else if (t.matches("[data-photo]")) {
@@ -855,14 +1082,31 @@ function maybeNotify() {
   try { new Notification("Замеры", { body: "Сегодня день замера." }); } catch (err) {}
 }
 function onDrag(event) {
-  const zone = event.target.closest && event.target.closest("#drop");
-  if (!zone) return;
+  const zone = document.getElementById("drop");
+  if (!zone || !event.target.closest || !event.target.closest("#drop")) return;
   event.preventDefault();
   if (event.type === "dragover") zone.classList.add("over");
-  if (event.type === "dragleave") zone.classList.remove("over");
+  if (event.type === "dragleave") {
+    const next = event.relatedTarget;
+    if (!next || !zone.contains(next)) zone.classList.remove("over");
+  }
   if (event.type === "drop") {
     zone.classList.remove("over");
     addFiles(event.dataTransfer.files);
+  }
+}
+async function refreshSignedUrls() {
+  if (!session || saving || loading) return;
+  try {
+    await signPhotos(state.entries);
+    if (draft) {
+      const mount = document.getElementById("photo-mount");
+      if (mount) mount.innerHTML = photoTiles();
+      return;
+    }
+    render();
+  } catch (err) {
+    console.error(err);
   }
 }
 
@@ -878,8 +1122,41 @@ app.addEventListener("submit", (event) => {
   if (event.target.id === "auth-form") submitAuth(event);
 });
 window.addEventListener("hashchange", () => {
-  if (session) route();
+  if (!session) return;
+  if (revertingHash) {
+    revertingHash = false;
+    return;
+  }
+  const next = location.hash || "#/";
+  if (saving) {
+    if (next !== appliedHash) {
+      revertingHash = true;
+      location.hash = appliedHash;
+    }
+    return;
+  }
+  if (dirty && next !== appliedHash) {
+    if (!confirm("Есть несохранённые изменения. Уйти без сохранения?")) {
+      revertingHash = true;
+      location.hash = appliedHash;
+      return;
+    }
+    dirty = false;
+  }
+  route();
 });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !session) return;
+  triedResign = false;
+  if (!signedAt || Date.now() - signedAt < 10 * 60 * 60 * 1000) return;
+  refreshSignedUrls();
+});
+app.addEventListener("error", (event) => {
+  const img = event.target;
+  if (!img || img.tagName !== "IMG" || !session || saving || loading || triedResign) return;
+  triedResign = true;
+  refreshSignedUrls();
+}, true);
 window.addEventListener("beforeunload", (event) => {
   if (!dirty) return;
   event.preventDefault();
@@ -908,15 +1185,27 @@ async function submitAuth(event) {
 async function openJournal() {
   if (opening) return opening;
   opening = (async () => {
+    loading = true;
     ui.status = "Открываю журнал…";
     render();
     try {
-      await loadState();
+      const fresh = await loadState();
+      loading = false;
+      loadFailed = false;
+      if (!fresh) {
+        if (dirty && draft) render();
+        else route();
+        maybeNotify();
+        return;
+      }
       ui.status = "";
       if (dirty && draft) render();
       else route();
       maybeNotify();
     } catch (err) {
+      console.error(err);
+      loading = false;
+      loadFailed = true;
       state = { entries: [] };
       ui.status = "Журнал не открылся. Обновите страницу.";
       render();
@@ -931,9 +1220,15 @@ async function openJournal() {
 sb.auth.onAuthStateChange((event, next) => {
   session = next;
   if (!next) {
+    releaseUnsavedPreviews();
     state = { entries: [] };
     draft = null;
     dirty = false;
+    saving = false;
+    loading = false;
+    loadFailed = false;
+    signedAt = 0;
+    triedResign = false;
     knownPaths = new Set();
     if (event === "INITIAL_SESSION" || event === "SIGNED_OUT") ui.status = "";
     showAuth();
