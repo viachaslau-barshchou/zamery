@@ -1,51 +1,3 @@
-const SEED = {
-  savedAt: "2026-11-29T20:23:00.000Z",
-  entries: [
-    {
-      date: "2026-09-28",
-      kind: "measure",
-      note: "Первый обмер. Фото в этот день нет.",
-      values: { chest: 92, bicepR: 29, bicepL: 28, waist: 80, thighL: 53.5, thighR: 53, glutes: 95 },
-      photos: []
-    },
-    {
-      date: "2026-10-19",
-      kind: "photo",
-      note: "Съёмка около 12:45. Ленты в этот день нет.",
-      values: {},
-      photos: []
-    },
-    {
-      date: "2026-10-27",
-      kind: "measure",
-      note: "Обмер через 8 дней после съёмки 19 октября.",
-      values: { chest: 93, bicepR: 30, bicepL: 29.5, waist: 79, thighR: 54, thighL: 53.5, glutes: 94 },
-      photos: []
-    },
-    {
-      date: "2026-11-14",
-      kind: "photo",
-      note: "Съёмка около 10:46. Ленты в этот день нет.",
-      values: {},
-      photos: []
-    },
-    {
-      date: "2026-11-20",
-      kind: "measure",
-      note: "Записан только живот.",
-      values: { belly: 85 },
-      photos: []
-    },
-    {
-      date: "2026-11-29",
-      kind: "both",
-      note: "Съёмка около 10:58 и обмер в тот же день.",
-      values: { glutes: 95, chest: 94, belly: 85, bicepL: 31.5, bicepR: 31, thighL: 54, thighR: 54, waist: 79 },
-      photos: []
-    }
-  ]
-};
-
 const METRICS = [
   { id: "neck", label: "Шея" },
   { id: "shoulders", label: "Плечи" },
@@ -215,26 +167,16 @@ async function signPhotos(entries) {
     if (byPath[photo.path]) photo.url = byPath[photo.path];
   });
 }
-async function ensureSeed() {
+async function ensureAccount() {
   const { data: account, error: accountError } = await sb.from("account").select("user_id").maybeSingle();
   if (accountError) throw accountError;
   if (account) return;
-  const rows = SEED.entries.map((entry) => ({
-    user_id: session.user.id,
-    date: entry.date,
-    kind: entry.kind,
-    note: entry.note,
-    values: entry.values,
-    photos: []
-  }));
-  const { error } = await sb.from("entries").upsert(rows, { onConflict: "user_id,date" });
-  if (error) throw error;
   const { error: readyError } = await sb.from("account").insert({ user_id: session.user.id });
   if (readyError && readyError.code !== "23505") throw readyError;
 }
 async function loadState() {
   const seen = revision;
-  await ensureSeed();
+  await ensureAccount();
   const { data, error } = await sb.from("entries").select("date,kind,note,values,photos").order("date");
   if (error) throw error;
   if (seen !== revision) return;
@@ -365,7 +307,12 @@ function reminderHTML() {
   return '<section class="remind"><p>Сегодня ' + esc(WEEKDAYS[ui.prefs.remind_weekday]) + ", день замера.</p>" +
     '<button type="button" class="btn primary" data-action="go" data-hash="#/edit">Новый замер</button></section>';
 }
+function emptyHTML(title) {
+  return "<h1>" + esc(title) + "</h1><section class=\"remind\"><p>Замеров пока нет.</p>" +
+    '<button type="button" class="btn primary" data-action="go" data-hash="#/edit">Добавить замер</button></section>';
+}
 function journalHTML() {
+  if (!sorted().length) return emptyHTML("Журнал");
   const items = sorted().map((e) => {
     return '<article class="entry"><div class="entry-head"><div><h2>' + esc(longDate(e.date)) + valueChip(e, "weight") + valueChip(e, "fat") + '</h2><span class="badge">' + esc(KIND_LABEL[e.kind] || "Запись") + '</span></div>' +
       '<button type="button" class="btn" data-action="go" data-hash="#/edit/' + esc(e.date) + '">Изменить</button></div>' +
@@ -513,6 +460,7 @@ function prefsHTML() {
     '<label class="field"><span class="label">День</span><select id="remind-day" class="pose-select">' + dayOptions + "</select></label></div></section>";
 }
 function trendsHTML() {
+  if (!sorted().length) return emptyHTML("Тренды");
   const groups = GROUPS.concat([{ title: "Вес и жир", ids: ["weight", "fat"] }]);
   const charts = groups.map((group) => chartSVG(group.title, group.ids)).filter(Boolean).join("");
   const body = charts || '<p class="empty-nums">Пока нет чисел, из которых можно построить тренд.</p>';
@@ -532,6 +480,7 @@ function previousPosePhoto(pose, beforeDate) {
 }
 function compareHTML() {
   const dates = sorted().map((entry) => entry.date);
+  if (!dates.length) return emptyHTML("Сравнение");
   if (!comparePick.left || !dates.includes(comparePick.left)) comparePick.left = dates.length > 1 ? dates[dates.length - 2] : (dates[0] || "");
   if (!comparePick.right || !dates.includes(comparePick.right)) comparePick.right = dates[dates.length - 1] || "";
   const options = (selected) => dates.map((date) => '<option value="' + esc(date) + '"' + (date === selected ? " selected" : "") + ">" + esc(longDate(date)) + "</option>").join("");
