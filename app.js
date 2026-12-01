@@ -61,14 +61,23 @@ const METRICS = [
   { id: "thighL", label: "Бедро левое" },
   { id: "calfR", label: "Голень правая" },
   { id: "calfL", label: "Голень левая" },
-  { id: "weight", label: "Вес", unit: "кг" }
+  { id: "weight", label: "Вес", unit: "кг", color: "#1c1915" },
+  { id: "fat", label: "Жир", unit: "%", color: "#8d3b2a" }
 ];
+const COLORS = {
+  neck: "#6b5b4b", shoulders: "#8d3b2a", chest: "#1d5a42",
+  bicepR: "#2c4a6e", bicepL: "#5b6e8a", forearmR: "#8a5a2b", forearmL: "#b08968",
+  waist: "#8d3b2a", belly: "#c46b4a", glutes: "#3d5c4a",
+  thighR: "#2c4a6e", thighL: "#6a7f9a", calfR: "#6b5344", calfL: "#a08b78"
+};
+METRICS.forEach((metric) => {
+  if (!metric.color) metric.color = COLORS[metric.id] || "#1c1915";
+});
 const GROUPS = [
   { title: "Шея, плечи, грудь", help: "Шея — нижняя треть. Плечи — обхват по самым широким точкам. Грудь — по соскам, лента сзади горизонтально.", ids: ["neck", "shoulders", "chest"] },
   { title: "Руки", help: "Бицепс и предплечье — самое широкое место, рука расслаблена.", ids: ["bicepR", "bicepL", "forearmR", "forearmL"] },
   { title: "Талия и живот", help: "Талия — самое узкое место. Живот — по пупку. Это разные обхваты.", ids: ["waist", "belly"] },
-  { title: "Таз и ноги", help: "Ягодицы — по самым широким точкам. Бедро — верхняя треть. Голень — самое широкое место.", ids: ["glutes", "thighR", "thighL", "calfR", "calfL"] },
-  { title: "Вес", help: "Если взвешивались в этот день.", ids: ["weight"] }
+  { title: "Таз и ноги", help: "Ягодицы — по самым широким точкам. Бедро — верхняя треть. Голень — самое широкое место.", ids: ["glutes", "thighR", "thighL", "calfR", "calfL"] }
 ];
 const POSES = [
   { id: "front", label: "Анфас" },
@@ -87,7 +96,10 @@ let session = null;
 let authMode = "login";
 let knownPaths = new Set();
 let opening = null;
-const ui = { status: "" };
+let revision = 0;
+const ui = { status: "", prefs: { goal_metric: "", goal_value: null, remind_weekday: null } };
+const WEEKDAYS = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"];
+let comparePick = { left: "", right: "" };
 const sb = window.supabase.createClient(window.ZAMERY_CONFIG.url, window.ZAMERY_CONFIG.key);
 
 function esc(s) {
@@ -221,9 +233,11 @@ async function ensureSeed() {
   if (readyError && readyError.code !== "23505") throw readyError;
 }
 async function loadState() {
+  const seen = revision;
   await ensureSeed();
   const { data, error } = await sb.from("entries").select("date,kind,note,values,photos").order("date");
   if (error) throw error;
+  if (seen !== revision) return;
   state = {
     entries: (data || []).map((row) => ({
       date: row.date,
@@ -239,8 +253,33 @@ async function loadState() {
     if (photo.path) knownPaths.add(photo.path);
   }));
   await signPhotos(state.entries);
+  await loadPrefs();
+}
+async function loadPrefs() {
+  const { data, error } = await sb.from("account").select("goal_metric, goal_value, remind_weekday").maybeSingle();
+  if (error) throw error;
+  ui.prefs = {
+    goal_metric: data && data.goal_metric || "",
+    goal_value: data && data.goal_value != null ? Number(data.goal_value) : null,
+    remind_weekday: data && data.remind_weekday != null ? Number(data.remind_weekday) : null
+  };
+}
+async function savePrefs(patch) {
+  ui.prefs = Object.assign({}, ui.prefs, patch);
+  const { error } = await sb.from("account").update({
+    goal_metric: ui.prefs.goal_metric || null,
+    goal_value: ui.prefs.goal_value,
+    remind_weekday: ui.prefs.remind_weekday
+  }).eq("user_id", session.user.id);
+  if (error) throw error;
+}
+function goalValue(metricId) {
+  if (!ui.prefs || ui.prefs.goal_metric !== metricId || ui.prefs.goal_value == null) return null;
+  const value = Number(ui.prefs.goal_value);
+  return Number.isFinite(value) ? value : null;
 }
 async function persist() {
+  revision += 1;
   try {
     for (const entry of state.entries) {
       for (const photo of entry.photos) {
@@ -299,15 +338,8 @@ function setStatus(text) {
   if (el) el.textContent = text;
 }
 
-function storageHTML() {
-  const who = session && session.user && session.user.email ? " (" + session.user.email + ")" : "";
-  return '<section class="store"><h2>Где хранятся замеры и фото</h2>' +
-    "<p>Цифры и фото лежат в вашей базе. Фото в закрытом хранилище: их видит только этот вход. На публичную страницу сайта снимки не попадают.</p>" +
-    "<p>Телефон и другой компьютер показывают тот же журнал после входа этой почтой" + esc(who) + ".</p>" +
-    "<p>Готовых фотографий в журнале нет: снимки нужно добавить к дате и нажать «Сохранить».</p></section>";
-}
 function measuresHTML(entry) {
-  const filled = METRICS.filter((m) => entry.values && entry.values[m.id] != null);
+  const filled = METRICS.filter((m) => m.id !== "weight" && m.id !== "fat" && entry.values && entry.values[m.id] != null);
   if (!filled.length) return '<p class="empty-nums">Обхватов в этот день нет.</p>';
   return '<dl class="measures">' + filled.map((m) => {
     return "<div><dt>" + esc(m.label) + "</dt><dd>" + esc(fmt(entry.values[m.id])) + " " + esc(unitOf(m.id)) + "</dd></div>";
@@ -321,14 +353,216 @@ function shotsHTML(entry) {
   }
   return '<div class="no-photo"><span>Фото не добавлены</span><button type="button" class="btn small" data-action="go" data-hash="#/edit/' + esc(entry.date) + '">Добавить</button></div>';
 }
+function valueChip(entry, id) {
+  const metric = METRICS.find((m) => m.id === id);
+  const value = entry.values && entry.values[id];
+  if (!metric || value == null) return "";
+  return '<span class="weight-chip">' + esc(fmt(value)) + " " + esc(metric.unit || "см") + "</span>";
+}
+function reminderHTML() {
+  if (ui.prefs.remind_weekday == null || new Date().getDay() !== ui.prefs.remind_weekday) return "";
+  if (entryByDate(todayISO())) return "";
+  return '<section class="remind"><p>Сегодня ' + esc(WEEKDAYS[ui.prefs.remind_weekday]) + ", день замера.</p>" +
+    '<button type="button" class="btn primary" data-action="go" data-hash="#/edit">Новый замер</button></section>';
+}
 function journalHTML() {
   const items = sorted().map((e) => {
-    return '<article class="entry"><div class="entry-head"><div><h2>' + esc(longDate(e.date)) + '</h2><span class="badge">' + esc(KIND_LABEL[e.kind] || "Запись") + '</span></div>' +
+    return '<article class="entry"><div class="entry-head"><div><h2>' + esc(longDate(e.date)) + valueChip(e, "weight") + valueChip(e, "fat") + '</h2><span class="badge">' + esc(KIND_LABEL[e.kind] || "Запись") + '</span></div>' +
       '<button type="button" class="btn" data-action="go" data-hash="#/edit/' + esc(e.date) + '">Изменить</button></div>' +
       measuresHTML(e) + (e.note ? '<p class="note">' + esc(e.note) + "</p>" : "") + shotsHTML(e) + "</article>";
   }).join("");
-  return "<h1>Журнал</h1><p class=\"lede\">Каждая дата — отдельная запись: обхваты, которые сняли в этот день, и фото к ним.</p>" +
-    storageHTML() + '<div class="list">' + items + "</div>";
+  return "<h1>Журнал</h1><p class=\"lede\">Каждая дата — отдельная запись: вес, обхваты и фото к ним.</p>" +
+    reminderHTML() + '<div class="list">' + items + "</div>";
+}
+function series(id) {
+  return sorted().filter((entry) => entry.values && entry.values[id] != null).map((entry) => ({
+    date: entry.date,
+    value: Number(entry.values[id])
+  }));
+}
+function signed(n) {
+  const value = Math.round(n * 10) / 10;
+  if (value > 0) return "+" + fmt(value);
+  if (value < 0) return "−" + fmt(Math.abs(value));
+  return "0";
+}
+function niceStep(span) {
+  const raw = span / 4;
+  if (!(raw > 0)) return 1;
+  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const err = raw / pow;
+  if (err < 1.5) return pow;
+  if (err < 3.5) return 2 * pow;
+  if (err < 7.5) return 5 * pow;
+  return 10 * pow;
+}
+function shiftLine(points, unit) {
+  if (points.length === 1) return "Одна точка: " + fmt(points[0].value) + " " + unit + ", " + shortDate(points[0].date);
+  const first = points[0];
+  const last = points[points.length - 1];
+  return fmt(first.value) + " → " + fmt(last.value) + " " + unit + " (" + signed(last.value - first.value) + "), " + shortDate(first.date) + "–" + shortDate(last.date);
+}
+function axisRange(rows) {
+  const vals = rows.flatMap((row) => row.points.map((point) => point.value));
+  rows.forEach((row) => {
+    const goal = goalValue(row.metric.id);
+    if (goal != null) vals.push(goal);
+  });
+  let yMin = Math.min.apply(null, vals);
+  let yMax = Math.max.apply(null, vals);
+  if (yMin === yMax) { yMin -= 1; yMax += 1; }
+  const span = yMax - yMin;
+  return { yMin: yMin - span * 0.18, yMax: yMax + span * 0.22 };
+}
+function chartSVG(title, ids) {
+  const present = ids.map((id) => ({ metric: METRICS.find((m) => m.id === id), points: series(id) })).filter((row) => row.points.length);
+  if (!present.length) return "";
+  const dates = [];
+  present.forEach((row) => row.points.forEach((point) => {
+    if (!dates.includes(point.date)) dates.push(point.date);
+  }));
+  dates.sort();
+  const units = [];
+  present.forEach((row) => {
+    const unit = row.metric.unit || "см";
+    if (!units.includes(unit)) units.push(unit);
+  });
+  const W = 640;
+  const H = 250;
+  const pad = { l: 46, r: units.length > 1 ? 46 : 14, t: 16, b: 36 };
+  const scales = {};
+  units.forEach((unit) => {
+    scales[unit] = axisRange(present.filter((row) => (row.metric.unit || "см") === unit));
+  });
+  const yOf = (unit, value) => {
+    const scale = scales[unit];
+    return pad.t + (1 - (value - scale.yMin) / (scale.yMax - scale.yMin)) * (H - pad.t - pad.b);
+  };
+  const t0 = Date.parse(dates[0] + "T00:00:00Z");
+  const t1 = Date.parse(dates[dates.length - 1] + "T00:00:00Z");
+  const xOf = (date) => {
+    if (t1 === t0) return (pad.l + W - pad.r) / 2;
+    return pad.l + (Date.parse(date + "T00:00:00Z") - t0) / (t1 - t0) * (W - pad.l - pad.r);
+  };
+  function axis(unit, side) {
+    const scale = scales[unit];
+    const step = niceStep(scale.yMax - scale.yMin);
+    let marks = "";
+    for (let value = Math.ceil(scale.yMin / step) * step; value <= scale.yMax + 1e-6; value += step) {
+      const y = yOf(unit, value);
+      const tick = Math.round(value * 10) / 10;
+      const x = side === "left" ? pad.l - 8 : W - pad.r + 8;
+      const anchor = side === "left" ? "end" : "start";
+      if (side === "left") {
+        marks += '<line x1="' + pad.l + '" y1="' + y.toFixed(1) + '" x2="' + (W - pad.r) + '" y2="' + y.toFixed(1) + '" stroke="#e6dfd4" stroke-width="1"></line>';
+      }
+      marks += '<text x="' + x + '" y="' + (y + 4).toFixed(1) + '" text-anchor="' + anchor + '" font-size="11" fill="#6f685e">' + esc(fmt(tick)) + "</text>";
+    }
+    return marks;
+  }
+  let grid = axis(units[0], "left");
+  if (units[1]) grid += axis(units[1], "right");
+  const guides = dates.map((date) => {
+    const x = xOf(date);
+    return '<line x1="' + x.toFixed(1) + '" y1="' + pad.t + '" x2="' + x.toFixed(1) + '" y2="' + (H - pad.b) + '" stroke="#eee6dc" stroke-width="1"></line>' +
+      '<text x="' + x.toFixed(1) + '" y="' + (H - 14) + '" text-anchor="middle" font-size="11" fill="#6f685e">' + esc(shortDate(date)) + "</text>";
+  }).join("");
+  const goals = present.map((row) => {
+    const goal = goalValue(row.metric.id);
+    if (goal == null) return "";
+    const y = yOf(row.metric.unit || "см", goal);
+    return '<line x1="' + pad.l + '" y1="' + y.toFixed(1) + '" x2="' + (W - pad.r) + '" y2="' + y.toFixed(1) + '" stroke="' + row.metric.color + '" stroke-width="1.5" stroke-dasharray="5 4"></line>';
+  }).join("");
+  const lines = present.map((row) => {
+    const unit = row.metric.unit || "см";
+    const color = row.metric.color;
+    const d = row.points.map((point, index) => (index ? "L" : "M") + xOf(point.date).toFixed(1) + "," + yOf(unit, point.value).toFixed(1)).join("");
+    const dots = row.points.map((point) => {
+      const label = row.metric.label + ", " + longDate(point.date) + ": " + fmt(point.value) + " " + unit;
+      return '<circle cx="' + xOf(point.date).toFixed(1) + '" cy="' + yOf(unit, point.value).toFixed(1) + '" r="4" fill="' + color + '"><title>' + esc(label) + "</title></circle>";
+    }).join("");
+    const path = row.points.length > 1 ? '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"></path>' : "";
+    return path + dots;
+  }).join("");
+  const legend = present.map((row) => {
+    return '<span><i class="sw" style="background:' + row.metric.color + '"></i>' + esc(row.metric.label) + "</span>";
+  }).join("");
+  const shifts = present.map((row) => {
+    const unit = row.metric.unit || "см";
+    const goal = goalValue(row.metric.id);
+    const now = row.points[row.points.length - 1].value;
+    const goalText = goal == null ? "" : ". Цель " + fmt(goal) + " " + unit + ", сейчас " + fmt(now) + " " + unit;
+    return esc(row.metric.label) + " " + esc(shiftLine(row.points, unit)) + esc(goalText);
+  }).join(" · ");
+  return '<section class="chart"><h2>' + esc(title) + "</h2><div class=\"legend\">" + legend + "</div>" +
+    '<svg viewBox="0 0 ' + W + " " + H + '" role="img"><title>' + esc(title) + "</title>" + grid + guides + goals + lines + "</svg>" +
+    '<p class="shift">' + shifts + "</p></section>";
+}
+function prefsHTML() {
+  const metricOptions = '<option value="">Без цели</option>' + METRICS.map((metric) => {
+    return '<option value="' + metric.id + '"' + (ui.prefs.goal_metric === metric.id ? " selected" : "") + ">" + esc(metric.label) + "</option>";
+  }).join("");
+  const dayOptions = '<option value="">Без напоминания</option>' + WEEKDAYS.map((name, index) => {
+    return '<option value="' + index + '"' + (ui.prefs.remind_weekday === index ? " selected" : "") + ">" + esc(name) + "</option>";
+  }).join("");
+  const goalRaw = ui.prefs.goal_value == null ? "" : String(ui.prefs.goal_value).replace(".", ",");
+  return '<section class="prefs"><div class="group"><h2>Цель</h2><p class="help">Одна цель. На графике она пунктиром.</p><div class="date-row">' +
+    '<label class="field"><span class="label">Что</span><select id="goal-metric" class="pose-select">' + metricOptions + "</select></label>" +
+    '<label class="field"><span class="label">Число</span><input id="goal-value" inputmode="decimal" value="' + esc(goalRaw) + '" autocomplete="off"></label></div></div>' +
+    '<div class="group"><h2>Напоминание</h2><p class="help">В этот день журнал напомнит, если замера ещё нет.</p>' +
+    '<label class="field"><span class="label">День</span><select id="remind-day" class="pose-select">' + dayOptions + "</select></label></div></section>";
+}
+function trendsHTML() {
+  const groups = GROUPS.concat([{ title: "Вес и жир", ids: ["weight", "fat"] }]);
+  const charts = groups.map((group) => chartSVG(group.title, group.ids)).filter(Boolean).join("");
+  const body = charts || '<p class="empty-nums">Пока нет чисел, из которых можно построить тренд.</p>';
+  return "<h1>Тренды</h1><p class=\"lede\">Линия соединяет только дни, когда это место измеряли. Пустая ячейка нулём не считается.</p>" +
+    prefsHTML() + '<div class="charts">' + body + "</div>";
+}
+function photoOn(entry, pose) {
+  return (entry.photos || []).find((photo) => photo.pose === pose && photoSrc(photo)) || null;
+}
+function previousPosePhoto(pose, beforeDate) {
+  const earlier = sorted().filter((entry) => entry.date < beforeDate);
+  for (let i = earlier.length - 1; i >= 0; i--) {
+    const photo = photoOn(earlier[i], pose);
+    if (photo) return photo;
+  }
+  return null;
+}
+function compareHTML() {
+  const dates = sorted().map((entry) => entry.date);
+  if (!comparePick.left || !dates.includes(comparePick.left)) comparePick.left = dates.length > 1 ? dates[dates.length - 2] : (dates[0] || "");
+  if (!comparePick.right || !dates.includes(comparePick.right)) comparePick.right = dates[dates.length - 1] || "";
+  const options = (selected) => dates.map((date) => '<option value="' + esc(date) + '"' + (date === selected ? " selected" : "") + ">" + esc(longDate(date)) + "</option>").join("");
+  const left = entryByDate(comparePick.left);
+  const right = entryByDate(comparePick.right);
+  let body = "";
+  if (!left || !right) body = '<p class="empty-nums">Нужны хотя бы две даты.</p>';
+  else if (left.date === right.date) body = '<p class="empty-nums">Выберите две разные даты.</p>';
+  else {
+    const poses = POSES.filter((pose) => photoOn(left, pose.id) || photoOn(right, pose.id));
+    const photos = poses.length ? poses.map((pose) => {
+      const frame = (entry) => {
+        const photo = photoOn(entry, pose.id);
+        if (!photo) return '<div class="missing">Нет кадра</div>';
+        return '<a href="' + esc(photoSrc(photo)) + '" target="_blank" rel="noopener"><img src="' + esc(photoSrc(photo)) + '" alt="' + esc(pose.label) + '"></a>';
+      };
+      return '<section class="group"><h2>' + esc(pose.label) + '</h2><div class="pair"><figure><figcaption>' + esc(shortDate(left.date)) + "</figcaption>" + frame(left) + "</figure><figure><figcaption>" + esc(shortDate(right.date)) + "</figcaption>" + frame(right) + "</figure></div></section>";
+    }).join("") : '<p class="empty-nums">На этих датах нет фото.</p>';
+    const rows = METRICS.filter((metric) => (left.values && left.values[metric.id] != null) || (right.values && right.values[metric.id] != null)).map((metric) => {
+      const a = left.values ? left.values[metric.id] : null;
+      const b = right.values ? right.values[metric.id] : null;
+      const unit = metric.unit || "см";
+      const change = a != null && b != null ? signed(b - a) + " " + unit : "—";
+      return "<div><dt>" + esc(metric.label) + "</dt><dd>" + (a == null ? "—" : esc(fmt(a) + " " + unit)) + "</dd><dd>" + (b == null ? "—" : esc(fmt(b) + " " + unit)) + "</dd><dd>" + esc(change) + "</dd></div>";
+    }).join("");
+    const nums = rows ? '<dl class="compare-nums"><div><dt></dt><dd>' + esc(shortDate(left.date)) + "</dd><dd>" + esc(shortDate(right.date)) + "</dd><dd>Сдвиг</dd></div>" + rows + "</dl>" : "";
+    body = nums + photos;
+  }
+  return "<h1>Сравнение</h1><p class=\"lede\">Две даты рядом: кадры одной стойки и разница чисел. Сдвиг считается от левой даты к правой.</p>" +
+    '<section class="group"><div class="date-row"><label class="field"><span class="label">Первая дата</span><select id="compare-left" class="pose-select">' + options(comparePick.left) + '</select></label>' +
+    '<label class="field"><span class="label">Вторая дата</span><select id="compare-right" class="pose-select">' + options(comparePick.right) + "</select></label></div></section>" + body;
 }
 function fieldHTML(m) {
   const raw = draft.values[m.id];
@@ -348,30 +582,38 @@ function photoTiles() {
   if (!draft.photos.length) return "";
   return '<div class="photo-grid">' + draft.photos.map((p) => {
     const options = POSES.map((pose) => '<option value="' + pose.id + '"' + (p.pose === pose.id ? " selected" : "") + ">" + esc(pose.label) + "</option>").join("");
-    return '<figure class="tile"><img src="' + esc(photoSrc(p)) + '" alt=""><div class="row"><label class="pose-label">Стойка<select class="pose-select" data-photo="' + esc(p.id) + '">' + options + '</select></label><button type="button" class="btn small danger" data-action="remove-photo" data-photo="' + esc(p.id) + '">Убрать</button></div></figure>';
+    const ghost = previousPosePhoto(p.pose, draft.date);
+    const frame = ghost
+      ? '<div class="frame"><img class="ghost" src="' + esc(photoSrc(ghost)) + '" alt=""><img class="fresh" src="' + esc(photoSrc(p)) + '" alt=""></div><p class="hint">Прошлый кадр этой стойки под новым, чтобы совпали поза и расстояние.</p>'
+      : '<div class="frame"><img class="fresh alone" src="' + esc(photoSrc(p)) + '" alt=""></div>';
+    return '<figure class="tile">' + frame + '<div class="row"><label class="pose-label">Стойка<select class="pose-select" data-photo="' + esc(p.id) + '">' + options + '</select></label><button type="button" class="btn small danger" data-action="remove-photo" data-photo="' + esc(p.id) + '">Убрать</button></div></figure>';
   }).join("") + "</div>";
 }
 function editorHTML() {
   const del = draft.isNew ? "" : '<button type="button" class="btn danger" data-action="delete">Удалить дату</button>';
   return "<h1>" + (draft.isNew ? "Новый замер" : esc(longDate(draft.originalDate))) + "</h1>" +
-    '<p class="lede">Пустое поле значит, что это место сегодня не мерили. После «Сохранить» цифры и фото запишутся в журнал. Их увидит любой вход с этой почтой.</p>' +
+    '<p class="lede">Пустое поле значит, что это место сегодня не мерили.</p>' +
     '<form class="editor" id="editor-form"><div class="stack">' +
-    '<section class="group"><label class="field"><span class="label">Дата</span><input class="date" id="draft-date" type="date" value="' + esc(draft.date) + '" required></label></section>' +
+    '<section class="group"><div class="date-row three"><label class="field"><span class="label">Дата</span><input class="date" id="draft-date" type="date" value="' + esc(draft.date) + '" required></label>' +
+    fieldHTML(METRICS.find((m) => m.id === "weight")) + fieldHTML(METRICS.find((m) => m.id === "fat")) + "</div></section>" +
     groupsHTML() +
     '<section class="group"><label class="field"><span class="label">Заметка</span><textarea class="text" id="draft-note">' + esc(draft.note) + "</textarea></label></section>" +
     '<div class="editor-actions"><div>' + del + '</div><div class="right"><button type="button" class="btn" data-action="cancel">Отмена</button><button type="submit" class="btn primary">Сохранить</button></div></div></div>' +
-    '<aside class="photo-panel"><h2>Фото</h2><p class="help">Анфас, профиль и спина. Снимок сжимается и записывается в закрытое хранилище вместе с замером.</p>' +
+    '<aside class="photo-panel"><h2>Фото</h2><p class="help">Анфас, профиль и спина.</p>' +
     '<div class="drop" id="drop"><strong>Добавить снимки</strong><span class="hint">Перетащите файлы сюда или выберите их на диске</span><button type="button" class="btn" data-action="pick-photos">Выбрать снимки</button><input id="photo-input" type="file" accept="image/*" multiple hidden></div>' +
     '<div id="photo-mount">' + photoTiles() + "</div></aside></form>";
 }
 function shell(body) {
   const who = session && session.user && session.user.email ? session.user.email : "Журнал обхватов";
+  const hash = location.hash || "#/";
+  const onTrends = hash === "#/trends";
+  const onCompare = hash === "#/compare";
   return '<main class="sheet"><header class="topbar"><div class="brand">Замеры<span>' + esc(who) + '</span></div><div class="actions"><span id="status">' + esc(ui.status) + "</span>" +
-    '<button type="button" class="btn" data-action="export">Скачать копию</button>' +
-    '<button type="button" class="btn" data-action="import">Загрузить копию</button>' +
+    '<button type="button" class="btn' + (hash === "#/" || hash === "" ? " on" : "") + '" data-action="go" data-hash="#/">Журнал</button>' +
+    '<button type="button" class="btn' + (onTrends ? " on" : "") + '" data-action="go" data-hash="#/trends">Тренды</button>' +
+    '<button type="button" class="btn' + (onCompare ? " on" : "") + '" data-action="go" data-hash="#/compare">Сравнение</button>' +
     '<button type="button" class="btn" data-action="logout">Выйти</button>' +
-    '<button type="button" class="btn primary" data-action="go" data-hash="#/edit">Новый замер</button>' +
-    '<input id="import-file" type="file" accept="application/json,.json" hidden></div></header>' + body + "</main>";
+    '<button type="button" class="btn primary" data-action="go" data-hash="#/edit">Новый замер</button></div></header>' + body + "</main>";
 }
 function authHTML() {
   const signup = authMode === "signup";
@@ -393,7 +635,9 @@ function render() {
     return;
   }
   const y = window.scrollY;
-  document.getElementById("app").innerHTML = shell(draft ? editorHTML() : journalHTML());
+  const hash = location.hash || "#/";
+  const body = draft ? editorHTML() : (hash === "#/trends" ? trendsHTML() : (hash === "#/compare" ? compareHTML() : journalHTML()));
+  document.getElementById("app").innerHTML = shell(body);
   if (!draft) window.scrollTo(0, y);
 }
 
@@ -513,52 +757,6 @@ async function saveDraft(event) {
   }
   location.hash = "#/";
 }
-function blobToDataUrl(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
-}
-async function exportState() {
-  const copy = structuredClone(state);
-  for (const entry of copy.entries) {
-    for (const photo of entry.photos || []) {
-      if (!photo.dataUrl && photo.url) {
-        const res = await fetch(photo.url);
-        photo.dataUrl = await blobToDataUrl(await res.blob());
-      }
-      delete photo.url;
-    }
-  }
-  const blob = new Blob([JSON.stringify(copy, null, 2)], { type: "application/json" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "zamery-backup.json";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(a.href);
-  setStatus("Копия скачана. В ней цифры и фото.");
-}
-async function importState(file) {
-  try {
-    const data = JSON.parse(await file.text());
-    if (!data || !Array.isArray(data.entries)) throw new Error("format");
-    delete data.commentary;
-    data.entries.forEach(ensure);
-    state = data;
-    dirty = false;
-    const ok = await persist();
-    setStatus(ok ? "Копия записана в журнал" : "Копия не записалась");
-    location.hash = "#/";
-    route();
-  } catch (err) {
-    setStatus("Этот файл не похож на копию журнала");
-  }
-}
-
 async function onClick(event) {
   const btn = event.target.closest("[data-action]");
   if (btn) {
@@ -577,8 +775,6 @@ async function onClick(event) {
       await sb.auth.signOut();
     } else if (action === "go") go(btn.getAttribute("data-hash"));
     else if (action === "cancel") go("#/");
-    else if (action === "export") exportState();
-    else if (action === "import") document.getElementById("import-file").click();
     else if (action === "pick-photos") document.getElementById("photo-input").click();
     else if (action === "remove-photo" && draft) {
       draft.photos = draft.photos.filter((p) => p.id !== btn.getAttribute("data-photo"));
@@ -615,23 +811,58 @@ function onInput(event) {
 }
 function onChange(event) {
   const t = event.target;
-  if (t.id === "import-file" && t.files && t.files[0]) {
-    importState(t.files[0]);
-    t.value = "";
+  if (t.id === "compare-left" || t.id === "compare-right") {
+    comparePick[t.id === "compare-left" ? "left" : "right"] = t.value;
+    render();
+    return;
+  }
+  if (t.id === "goal-metric" || t.id === "goal-value") {
+    const metric = document.getElementById("goal-metric");
+    const value = document.getElementById("goal-value");
+    savePrefs({
+      goal_metric: metric ? metric.value : "",
+      goal_value: value ? parseNum(value.value) : null
+    }).then(() => {
+      setStatus("Цель сохранена");
+      render();
+    }).catch(() => setStatus("Цель не сохранилась"));
+    return;
+  }
+  if (t.id === "remind-day") {
+    const day = t.value === "" ? null : Number(t.value);
+    if (day != null && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
+    savePrefs({ remind_weekday: day }).then(() => setStatus("День напоминания сохранён")).catch(() => setStatus("День не сохранился"));
     return;
   }
   if (!draft) return;
   if (t.id === "draft-date") {
     draft.date = t.value;
     dirty = true;
+    const mount = document.getElementById("photo-mount");
+    if (mount) mount.innerHTML = photoTiles();
   } else if (t.matches("[data-photo]")) {
     const photo = draft.photos.find((p) => p.id === t.getAttribute("data-photo"));
     if (photo) photo.pose = t.value;
     dirty = true;
+    const mount = document.getElementById("photo-mount");
+    if (mount) mount.innerHTML = photoTiles();
   } else if (t.id === "photo-input") {
     addFiles(t.files);
     t.value = "";
   }
+}
+function maybeNotify() {
+  if (ui.prefs.remind_weekday == null || new Date().getDay() !== ui.prefs.remind_weekday) return;
+  if (entryByDate(todayISO())) return;
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  const key = "zamery-remind-" + todayISO();
+  try {
+    if (localStorage.getItem(key)) return;
+    localStorage.setItem(key, "1");
+  } catch (err) {
+    return;
+  }
+  try { new Notification("Замеры", { body: "Сегодня день замера." }); } catch (err) {}
 }
 function onDrag(event) {
   const zone = event.target.closest && event.target.closest("#drop");
@@ -692,7 +923,9 @@ async function openJournal() {
     try {
       await loadState();
       ui.status = "";
-      route();
+      if (dirty && draft) render();
+      else route();
+      maybeNotify();
     } catch (err) {
       state = { entries: [] };
       ui.status = "Журнал не открылся. Обновите страницу.";

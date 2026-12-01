@@ -16,6 +16,13 @@ create table if not exists public.account (
   user_id uuid primary key references auth.users (id) on delete cascade
 );
 
+alter table public.account add column if not exists goal_metric text;
+alter table public.account add column if not exists goal_value numeric;
+alter table public.account add column if not exists remind_weekday smallint;
+alter table public.account drop constraint if exists account_remind_weekday_check;
+alter table public.account add constraint account_remind_weekday_check
+  check (remind_weekday is null or remind_weekday between 0 and 6);
+
 alter table public.entries enable row level security;
 alter table public.account enable row level security;
 
@@ -25,6 +32,7 @@ drop policy if exists entries_update on public.entries;
 drop policy if exists entries_delete on public.entries;
 drop policy if exists account_select on public.account;
 drop policy if exists account_insert on public.account;
+drop policy if exists account_update on public.account;
 drop policy if exists account_delete on public.account;
 
 create policy entries_select on public.entries
@@ -52,6 +60,11 @@ create policy account_insert on public.account
   for insert to authenticated
   with check (auth.uid() = user_id);
 
+create policy account_update on public.account
+  for update to authenticated
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
 create policy account_delete on public.account
   for delete to authenticated
   using (auth.uid() = user_id);
@@ -60,9 +73,9 @@ grant usage on schema public to anon, authenticated;
 revoke all on public.entries from anon, public;
 revoke all on public.account from anon, public;
 grant select, insert, update, delete on public.entries to authenticated;
-grant select, insert, delete on public.account to authenticated;
+grant select, insert, update, delete on public.account to authenticated;
 revoke truncate, trigger, references on public.entries from authenticated;
-revoke truncate, trigger, references, update on public.account from authenticated;
+revoke truncate, trigger, references on public.account from authenticated;
 
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('photos', 'photos', false, 5242880, array['image/jpeg'])
